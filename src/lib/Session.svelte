@@ -325,6 +325,9 @@
     });
 
     term.open(termHost!);
+    // 捕获阶段先于 xterm 的处理；面板保留焦点时点终端（焦点没变化）也能收起
+    termHost!.addEventListener('pointerdown', hideSftpPanel, true);
+    termHost!.addEventListener('focusin', hideSftpPanel);
 
     // IME 接管（仅 Linux/WebKitGTK+fcitx）：fcitx 在后续候选提交时不发 compositionstart，
     // 且 xterm 与目标元素上的监听先于同元素后注册者执行——所以拦截必须挂在父节点(termHost)
@@ -527,6 +530,10 @@
 
   // 图标按钮/面板关闭按钮：按下不抢焦点，收起面板后把焦点交还终端输入框
   const noFocus = (e: MouseEvent) => e.preventDefault();
+  // 点击终端或焦点回到终端时收起内嵌 SFTP 面板，效果等同再点一次工具条上的 📁
+  function hideSftpPanel() {
+    if (showSftp && prefSftpWindow !== 'window') showSftp = false;
+  }
   // 只在面板从“开”变“关”时回收焦点；active 等只懒读，避免切标签时误触发
   let prevSftp = false, prevFwd = false;
   $effect(() => {
@@ -543,6 +550,8 @@
 
   onDestroy(() => {
     window.removeEventListener('keydown', onWinKeydown, true);
+    termHost?.removeEventListener('pointerdown', hideSftpPanel, true);
+    termHost?.removeEventListener('focusin', hideSftpPanel);
     for (const u of unlistenAll) u();
     // 显式释放 GPU 上下文，避免每关一个标签漏一份（顺带拆掉 webglcontextlost 捕获监听）
     unloadWebgl();
