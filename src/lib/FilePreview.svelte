@@ -1,9 +1,10 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import { escapeHtml, highlight, languageFor } from './highlight';
+  import CodeEditor from './CodeEditor.svelte';
 
-  type Props = { sid: string; path: string; name: string; nonce?: number };
-  let { sid, path, name, nonce = 0 }: Props = $props();
+  type Props = { sid: string; path: string; name: string; nonce?: number; onSaved?: (path: string) => void };
+  let { sid, path, name, nonce = 0, onSaved }: Props = $props();
 
   type Payload = {
     kind: 'text' | 'image' | 'binary' | 'too_large';
@@ -15,6 +16,9 @@
     truncated: boolean;
     encoding_hint: string | null;
   };
+  type SaveOutcome = { conflict: boolean; size: number; mtime: number };
+  type Encoding = 'utf-8' | 'utf-8-bom' | 'utf-16le' | 'utf-16be' | 'gbk' | 'lossy';
+  type Decoded = { text: string; enc: Encoding };
 
   let payload = $state<Payload | null>(null);
   let loading = $state(false);
@@ -22,6 +26,17 @@
   let zoom = $state<'fit' | 'actual'>('fit');
   let imgFailed = $state(false);
   let copied = $state(false);
+
+  let editing = $state(false);
+  let draft = $state('');
+  let editOriginal = $state('');
+  let editEol = $state('\n');
+  let editBom = $state(false);
+  let saving = $state(false);
+  let saveError = $state('');
+  let saveNote = $state('');
+  let conflict = $state<{ size: number; mtime: number } | null>(null);
+
   let seq = 0;
 
   function b64Bytes(s: string): Uint8Array {
@@ -31,27 +46,31 @@
     return out;
   }
 
-  function decodeText(bytes: Uint8Array, hint: string | null): string {
+  function decodeText(bytes: Uint8Array, hint: string | null): Decoded {
     const tryDecode = (label: string, fatal = false): string | null => {
       try { return new TextDecoder(label, { fatal }).decode(bytes); } catch { return null; }
     };
-    if (hint) {
+    if (hint === 'utf-16le' || hint === 'utf-16be') {
       const s = tryDecode(hint);
-      if (s !== null) return s;
+      if (s !== null) return { text: s, enc: hint };
+    }
+    if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+      const s = tryDecode('utf-8');
+      if (s !== null) return { text: s, enc: 'utf-8-bom' };
     }
     if (bytes[0] === 0xff && bytes[1] === 0xfe) {
       const s = tryDecode('utf-16le');
-      if (s !== null) return s;
+      if (s !== null) return { text: s, enc: 'utf-16le' };
     }
     if (bytes[0] === 0xfe && bytes[1] === 0xff) {
       const s = tryDecode('utf-16be');
-      if (s !== null) return s;
+      if (s !== null) return { text: s, enc: 'utf-16be' };
     }
     const utf8 = tryDecode('utf-8', true);
-    if (utf8 !== null) return utf8;
+    if (utf8 !== null) return { text: utf8, enc: 'utf-8' };
     const gbk = tryDecode('gbk');
-    if (gbk !== null) return gbk;
-    return new TextDecoder().decode(bytes);
+    if (gbk !== null) return { text: gbk, enc: 'gbk' };
+    return { text: new TextDecoder().decode(bytes), enc: 'lossy' };
   }
 
   async function load(p: string) {
@@ -59,6 +78,7 @@
     const my = ++seq;
     loading = true;
     error = '';
+    saveNote = '';
     payload = null;
     imgFailed = false;
     zoom = 'fit';
@@ -80,7 +100,23 @@
     if (p) void load(p);
   });
 
-  const text = $derived(payload?.kind === 'text' ? decodeText(b64Bytes(payload.data), payload.encoding_hint) : '');
+  const decoded = $derived.by((): Decoded => {
+    if (payload?.kind !== 'text') return { text: '', enc: 'utf-8' };
+    return decodeText(b64Bytes(payload.data), payload.encoding_hint);
+  });
+  const text = $derived(decoded.text);
+  const editable = $derived(
+    payload?.kind === 'text' && !payload.truncated && (decoded.enc === 'utf-8' || decoded.enc === 'utf-8-bom'),
+  );
+  const dirty = $derived(editing && draft !== editOriginal);
+
+  const encodingLabel = $derived(
+    decoded.enc === 'utf-8-bom' ? 'UTF-8 BOM'
+      : decoded.enc === 'utf-8' ? 'UTF-8'
+      : decoded.enc === 'gbk' ? 'GBK'
+      : decoded.enc === 'utf-16le' ? 'UTF-16LE'
+      : decoded.enc === 'utf-16be' ? 'UTF-16BE' : '非 UTF-8',
+  );
 
   function countLines(s: string): number {
     if (!s) return 0;
@@ -117,6 +153,83 @@
       setTimeout(() => { copied = false; }, 1200);
     } catch { /* 忽略 */ }
   }
+
+  function startEdit() {
+    if (!editable) return;
+    editEol = text.includes('\r\n') ? '\r\n' : '\n';
+    editBom = decoded.enc === 'utf-8-bom';
+    draft = text.replace(/\r\n/g, '\n');
+    editOriginal = draft;
+    conflict = null;
+    saveError = '';
+    saveNote = '';
+    editing = true;
+  }
+
+  function cancelEdit() {
+    if (saving) return;
+    if (dirty && !confirm('放弃未保存的修改？')) return;
+    editing = false;
+    conflict = null;
+    saveError = '';
+  }
+
+  function draftBytes(): Uint8Array {
+    let s = draft;
+    if (editEol === '\r\n') s = s.replace(/\n/g, '\r\n');
+    const body = new TextEncoder().encode(s);
+    if (!editBom) return body;
+    const out = new Uint8Array(body.length + 3);
+    out.set([0xef, 0xbb, 0xbf], 0);
+    out.set(body, 3);
+    return out;
+  }
+
+  function toB64(bytes: Uint8Array): string {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  async function doSave(force: boolean) {
+    const p = payload;
+    if (!p || saving) return;
+    saving = true;
+    saveError = '';
+    conflict = null;
+    try {
+      const r = await invoke<SaveOutcome>('sftp_preview_save', {
+        sid,
+        path,
+        data: toB64(draftBytes()),
+        expectMtime: p.mtime,
+        expectSize: p.size ?? 0,
+        force,
+      });
+      if (r.conflict) {
+        conflict = { size: r.size, mtime: r.mtime };
+        return;
+      }
+      editing = false;
+      onSaved?.(path);
+      await load(path);
+      saveNote = '已保存';
+    } catch (e) {
+      saveError = String(e);
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function reloadRemote() {
+    editing = false;
+    conflict = null;
+    saveError = '';
+    await load(path);
+  }
 </script>
 
 {#if path}
@@ -131,9 +244,18 @@
         <span>{fmtDate(payload.mtime)}</span>
         <span>{fmtMode(payload.mode)}</span>
         {#if payload.kind === 'text' && languageFor(path)}<span>{languageFor(path)}</span>{/if}
+        {#if payload.kind === 'text' && !editable}
+          <span class="ro" title="只有 UTF-8 且未截断的文本可以在应用内编辑">
+            {payload.truncated ? '过大 · 只读' : `${encodingLabel} · 只读`}
+          </span>
+        {/if}
+        {#if saveNote}<span class="saved">{saveNote}</span>{/if}
       </div>
     {/if}
     <div class="ops">
+      {#if editable}
+        <button class="primary" onclick={startEdit} title="在应用内编辑（仅 UTF-8）">编辑</button>
+      {/if}
       {#if payload?.kind === 'image'}
         <button onclick={() => (zoom = zoom === 'fit' ? 'actual' : 'fit')}>
           {zoom === 'fit' ? '原始尺寸' : '适应窗口'}
@@ -179,6 +301,41 @@
       </div>
     {/if}
   </div>
+
+  {#if editing}
+    <div class="editmask" role="dialog" aria-modal="true" aria-label={`编辑 ${name}`}>
+      <div class="edithead">
+        <div class="titles">
+          <div class="hname" title={name}>{name}</div>
+          <div class="hpath" title={path}>{path}</div>
+        </div>
+        <div class="editstate">
+          {dirty ? '有未保存修改' : '未修改'} · {editBom ? 'UTF-8 BOM' : 'UTF-8'} · {editEol === '\r\n' ? 'CRLF' : 'LF'}
+        </div>
+        <div class="ops">
+          <button class="primary" disabled={saving || !dirty || !!conflict} onclick={() => void doSave(false)}>
+            {saving ? '保存中…' : '保存'}
+          </button>
+          <button disabled={saving} onclick={cancelEdit}>取消</button>
+        </div>
+      </div>
+      {#if conflict}
+        <div class="conflict">
+          <span>远端文件已被修改（{fmtSize(conflict.size)} · {fmtDate(conflict.mtime)}），保存会覆盖对方的改动。</span>
+          <button class="danger" onclick={() => void doSave(true)}>覆盖保存</button>
+          <button onclick={() => void reloadRemote()}>重新加载</button>
+        </div>
+      {:else if saveError}
+        <div class="banner err">
+          <span>{saveError}</span>
+          <button onclick={() => (saveError = '')} aria-label="关闭提示">✕</button>
+        </div>
+      {/if}
+      <div class="editbody">
+        <CodeEditor value={draft} {path} onChange={(v) => (draft = v)} />
+      </div>
+    </div>
+  {/if}
 {:else}
   <div class="msg empty">选择左侧文件预览</div>
 {/if}
@@ -189,9 +346,14 @@
   .hname { color: #eee; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .hpath { color: #777; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
   .chips { display: flex; gap: 10px; color: #888; font-size: 12px; flex-shrink: 0; }
+  .chips .ro { color: #e6a23c; }
+  .chips .saved { color: #7cc47f; }
   .ops { display: flex; gap: 6px; flex-shrink: 0; }
   .ops button { background: #232323; border: 1px solid #3a3a3a; color: #bbb; border-radius: 5px; padding: 3px 9px; font-size: 12px; cursor: pointer; }
   .ops button:hover { border-color: #8ab4f8; color: #8ab4f8; }
+  .ops button.primary { border-color: #4c8bf5; background: #233a5c; color: #cfe1ff; }
+  .ops button:disabled { opacity: .5; cursor: default; }
+  .ops button:disabled:hover { border-color: #3a3a3a; color: #bbb; }
   .body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .msg { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: #888; font-size: 13px; }
   .msg.err { color: #e57373; }
@@ -210,4 +372,15 @@
   .code { margin: 0; padding: 8px 16px; white-space: pre; }
   .code code { font: inherit; }
   :global(.hljs) { background: transparent !important; padding: 0 !important; overflow: visible !important; }
+
+  .editmask { position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column; background: #161616; color: #ddd; }
+  .edithead { display: flex; align-items: center; gap: 12px; padding: 8px 12px; background: #1a1a1a; border-bottom: 1px solid #2a2a2a; flex-shrink: 0; }
+  .editstate { color: #999; font-size: 12px; flex-shrink: 0; }
+  .editbody { flex: 1; min-height: 0; }
+  .conflict { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 12px; font-size: 12px;
+    background: #3a2f18; color: #e6c07b; border-bottom: 1px solid #4a3c20; flex-shrink: 0; }
+  .conflict button { background: #2a2a2a; border: 1px solid #5c4a26; color: #e6c07b; border-radius: 5px; padding: 2px 9px; font-size: 12px; cursor: pointer; }
+  .conflict button.danger { background: #4a1d1d; border-color: #6b2b2b; color: #f0a0a0; }
+  .banner.err { display: flex; justify-content: space-between; align-items: center; background: #4a1d1d; color: #f0a0a0; border-bottom-color: #6b2b2b; flex-shrink: 0; }
+  .banner.err button { background: none; border: none; color: inherit; cursor: pointer; }
 </style>

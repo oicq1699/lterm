@@ -5,7 +5,7 @@
 //! 路径支持 ~ 写法，用来验证展开逻辑）。
 
 use lterm_lib::auth;
-use lterm_lib::sftp::{download_core, download_tree, preview_core, remote_list, remote_remove, upload_core, upload_tree};
+use lterm_lib::sftp::{download_core, download_tree, preview_core, remote_list, remote_remove, save_text_core, upload_core, upload_tree};
 use lterm_lib::store::{AuthMethod, ServerProfile};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use russh::client;
@@ -202,6 +202,59 @@ async fn real_sftp_preview_text_and_image() {
 
     remote_remove(&sftp, &dir, true).await.unwrap();
     tokio::fs::remove_dir_all(&tmp).await.ok();
+}
+
+#[tokio::test]
+async fn real_sftp_preview_save_roundtrip() {
+    if enabled().is_none() {
+        return;
+    }
+    let mut handle = connect_real().await;
+    let sftp = open_sftp(&mut handle).await;
+
+    let home = sftp.canonicalize(".").await.unwrap();
+    let dir = format!("{home}/lterm_save_test");
+    let _ = remote_remove(&sftp, &dir, true).await;
+    sftp.create_dir(&dir).await.unwrap();
+    let remote = format!("{dir}/note.txt");
+    let original = b"hello\n";
+    let tmp = std::env::temp_dir().join(format!("lterm-save-{}", std::process::id()));
+    tokio::fs::write(&tmp, original).await.unwrap();
+    upload_core(&sftp, &tmp.to_string_lossy(), &remote, None, &mut |_, _| {})
+        .await
+        .unwrap();
+
+    let p = preview_core(&sftp, &remote).await.unwrap();
+    assert_eq!(p.kind, "text");
+    let expect_mtime = p.mtime;
+    let expect_size = p.size.unwrap();
+
+    let updated = b"hello\nworld\n";
+    let ok = save_text_core(&sftp, &remote, updated.to_vec(), expect_mtime, expect_size, false)
+        .await
+        .unwrap();
+    assert!(!ok.conflict);
+    let p2 = preview_core(&sftp, &remote).await.unwrap();
+    assert_eq!(B64.decode(&p2.data).unwrap(), updated);
+
+    // 用过期的快照再保存应返回冲突且不改文件
+    let stale = save_text_core(&sftp, &remote, b"overwrite".to_vec(), expect_mtime, expect_size, false)
+        .await
+        .unwrap();
+    assert!(stale.conflict, "mtime/size 不符时应报冲突");
+    let p3 = preview_core(&sftp, &remote).await.unwrap();
+    assert_eq!(B64.decode(&p3.data).unwrap(), updated, "冲突时不应写入");
+
+    // force 覆盖
+    let forced = save_text_core(&sftp, &remote, b"forced\n".to_vec(), expect_mtime, expect_size, true)
+        .await
+        .unwrap();
+    assert!(!forced.conflict);
+    let p4 = preview_core(&sftp, &remote).await.unwrap();
+    assert_eq!(B64.decode(&p4.data).unwrap(), b"forced\n");
+
+    remote_remove(&sftp, &dir, true).await.unwrap();
+    tokio::fs::remove_file(&tmp).await.ok();
 }
 
 #[tokio::test]

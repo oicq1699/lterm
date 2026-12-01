@@ -17,6 +17,8 @@ const PREVIEW_TEXT_BYTES: u64 = 1024 * 1024;
 const PREVIEW_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 /// 头部嗅探长度：用于图片魔数、NUL 二进制判定与 BOM 识别。
 const PREVIEW_SNIFF_BYTES: usize = 8192;
+/// 内置编辑保存上限：预览本身只开放 1 MiB，留足增长余量但挡住误操作。
+const MAX_SAVE_BYTES: usize = 4 * 1024 * 1024;
 const EDIT_STATUS_EVENT: &str = "sftp-edit-status";
 const DISCONNECTED_MSG: &str = "SFTP 连接已断开";
 
@@ -33,6 +35,14 @@ pub struct PreviewPayload {
     pub truncated: bool,
     /// 检测到 UTF-16 BOM 时给出 utf-16le / utf-16be，前端据此解码
     pub encoding_hint: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct SaveOutcome {
+    /// 远端在读取后又被改动（mtime/size 不符），未写入
+    pub conflict: bool,
+    pub size: u64,
+    pub mtime: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -210,6 +220,14 @@ pub enum SftpJob {
         path: String,
         reply: oneshot::Sender<Result<PreviewPayload, String>>,
     },
+    SaveText {
+        path: String,
+        data: Vec<u8>,
+        expect_mtime: u64,
+        expect_size: u64,
+        force: bool,
+        reply: oneshot::Sender<Result<SaveOutcome, String>>,
+    },
 }
 
 #[derive(Default)]
@@ -339,6 +357,12 @@ pub fn spawn_worker(
                     let sftp = sftp.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = reply.send(preview_core(&sftp, &path).await);
+                    });
+                }
+                SftpJob::SaveText { path, data, expect_mtime, expect_size, force, reply } => {
+                    let sftp = sftp.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = reply.send(save_text_core(&sftp, &path, data, expect_mtime, expect_size, force).await);
                     });
                 }
                 SftpJob::Cancel { transfer_id } => {
@@ -894,6 +918,46 @@ pub async fn preview_core(sftp: &SftpSession, path: &str) -> Result<PreviewPaylo
     Ok(preview_payload("text", data, None, size, mtime, mode, truncated, hint))
 }
 
+/// 覆盖写入远端文本文件；`expect_mtime/expect_size` 是读取预览时的快照，
+/// 不一致且未 `force` 时返回冲突，交由前端决定覆盖还是重新加载。
+pub async fn save_text_core(
+    sftp: &SftpSession,
+    path: &str,
+    data: Vec<u8>,
+    expect_mtime: u64,
+    expect_size: u64,
+    force: bool,
+) -> Result<SaveOutcome, String> {
+    if data.len() > MAX_SAVE_BYTES {
+        return Err("文件过大（上限 4 MiB），无法在应用内保存".to_string());
+    }
+    let meta = sftp.metadata(path).await.map_err(|e| format!("远端 stat 失败: {e}"))?;
+    if meta.is_dir() {
+        return Err("目录不能写入".to_string());
+    }
+    let mtime = meta.mtime.unwrap_or(0) as u64;
+    let size = meta.size.unwrap_or(0);
+    if !force && (mtime != expect_mtime || size != expect_size) {
+        return Ok(SaveOutcome { conflict: true, size, mtime });
+    }
+    let mode = meta.permissions.map(|p| p & 0o7777);
+    let mut f = sftp.create(path).await.map_err(|e| format!("打开远端文件失败: {e}"))?;
+    f.write_all(&data).await.map_err(|e| format!("远端写入失败: {e}"))?;
+    f.flush().await.map_err(|e| e.to_string())?;
+    f.close().await.map_err(|e| e.to_string())?;
+    // create 对已存在文件会保留权限；若期间文件被删/重建，这里尽量恢复原权限
+    if let Some(mode) = mode {
+        let attrs = russh_sftp::client::fs::Metadata { permissions: Some(mode), ..Default::default() };
+        let _ = sftp.set_metadata(path, attrs).await;
+    }
+    let meta = sftp.metadata(path).await.map_err(|e| format!("远端 stat 失败: {e}"))?;
+    Ok(SaveOutcome {
+        conflict: false,
+        size: meta.size.unwrap_or(0),
+        mtime: meta.mtime.unwrap_or(0) as u64,
+    })
+}
+
 // ---------- Tauri 命令 ----------
 
 fn job_tx(registry: &State<Mutex<SftpRegistry>>, sid: &str) -> Result<mpsc::UnboundedSender<SftpJob>, String> {
@@ -1140,6 +1204,24 @@ pub async fn sftp_preview(
     let tx = job_tx(&registry, &sid)?;
     let (r, rx) = oneshot::channel();
     tx.send(SftpJob::Preview { path, reply: r }).map_err(|_| "SFTP worker 已退出".to_string())?;
+    rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
+}
+
+#[tauri::command]
+pub async fn sftp_preview_save(
+    registry: State<'_, Mutex<SftpRegistry>>,
+    sid: String,
+    path: String,
+    data: String,
+    expect_mtime: u64,
+    expect_size: u64,
+    force: bool,
+) -> Result<SaveOutcome, String> {
+    let bytes = B64.decode(data.as_bytes()).map_err(|e| format!("保存内容解码失败: {e}"))?;
+    let tx = job_tx(&registry, &sid)?;
+    let (r, rx) = oneshot::channel();
+    tx.send(SftpJob::SaveText { path, data: bytes, expect_mtime, expect_size, force, reply: r })
+        .map_err(|_| "SFTP worker 已退出".to_string())?;
     rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
 }
 

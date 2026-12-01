@@ -175,6 +175,19 @@
     previewNonce++;
     await init();
   }
+
+  // 应用内保存后大小/时间会变，重载文件所在目录让树里的元数据跟上
+  async function refreshParentDir(file: string) {
+    const i = file.lastIndexOf('/');
+    const dir = i <= 0 ? '/' : file.slice(0, i);
+    try {
+      if (dir === '/') {
+        rootEntries = await listDir('/');
+      } else if (childEntries[dir]) {
+        childEntries = { ...childEntries, [dir]: await listDir(dir) };
+      }
+    } catch { /* 刷新失败不影响编辑结果 */ }
+  }
 </script>
 
 <div class="wrap">
@@ -218,7 +231,8 @@
     {/if}
   </aside>
   <main class="main">
-    <FilePreview {sid} path={selectedPath ?? ''} name={selectedName} nonce={previewNonce} />
+    <FilePreview {sid} path={selectedPath ?? ''} name={selectedName} nonce={previewNonce}
+                 onSaved={(p) => void refreshParentDir(p)} />
   </main>
 </div>
 
