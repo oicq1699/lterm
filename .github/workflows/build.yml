@@ -1,6 +1,7 @@
 name: build-release
 
-# 推送 v* 标签（如 v0.6.0）或手动触发时，构建 Windows NSIS 安装器与 Linux AppImage；
+# 推送 v* 标签（如 v0.6.0）或手动触发时，构建 Windows NSIS 安装器、
+# Linux AppImage（自更新用）、Linux deb 安装包，并附带裸 ELF 二进制 lterm；
 # 打标签时再由单独的 release 任务统一生成 latest.json 并上传一次，避免矩阵任务重复发版。
 on:
   push:
@@ -19,7 +20,7 @@ jobs:
           - os: windows-latest
             bundles: nsis
           - os: ubuntu-22.04
-            bundles: appimage
+            bundles: appimage,deb
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -53,7 +54,8 @@ jobs:
         run: npx tauri build --bundles ${{ matrix.bundles }}
 
       # 打包器每构建一种安装包都会还原未打补丁的主程序，因此这里的 lterm.exe 是便携版，
-      # install_kind() 会返回 portable；unix 侧只收 AppImage 及其签名。
+      # install_kind() 会返回 portable；unix 侧同样收集裸 lterm（依赖系统的 WebKitGTK 4.1），
+      # 以及 AppImage/签名与 deb 安装包。
       - name: Collect artifacts
         shell: bash
         run: |
@@ -63,8 +65,10 @@ jobs:
             cp src-tauri/target/release/bundle/nsis/*.exe out/
             cp src-tauri/target/release/bundle/nsis/*.exe.sig out/
           else
+            cp src-tauri/target/release/lterm out/lterm
             cp src-tauri/target/release/bundle/appimage/*.AppImage out/
             cp src-tauri/target/release/bundle/appimage/*.AppImage.sig out/
+            cp src-tauri/target/release/bundle/deb/*.deb out/
           fi
 
       - uses: actions/upload-artifact@v4

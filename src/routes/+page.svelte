@@ -211,6 +211,7 @@
   // 安装形态由后端探测：便携版没有可替换的安装包，自动更新只能走手动下载
   type InstallKind = 'portable' | 'nsis' | 'appimage' | 'msi' | 'other' | '';
   const PORTABLE_UPDATE_HINT = '便携版请手动下载安装包，安装一次后可自动更新';
+  const OTHER_UPDATE_HINT = 'deb 等系统包请手动下载新版本；自动更新仅支持 AppImage / Windows NSIS 安装版';
   let currentVersion = $state('');
   let update = $state<Release | null>(null);
   let updateDismissed = $state(false);
@@ -281,7 +282,10 @@
   // 自动更新只负责下载安装；检测与说明仍以更新服务器的 latest.json 为准
   async function autoUpdate() {
     if (autoUpdating) return;
-    if (installKind === 'portable') { autoMsg = PORTABLE_UPDATE_HINT; return; }
+    if (installKind === 'portable' || installKind === 'other') {
+      autoMsg = installKind === 'other' ? OTHER_UPDATE_HINT : PORTABLE_UPDATE_HINT;
+      return;
+    }
     autoUpdating = true;
     autoProgress = 0;
     autoMsg = '正在准备自动更新…';
@@ -1567,8 +1571,8 @@
             <button class="sclose" onmousedown={noFocus} onclick={() => updateOpen = false} aria-label="关闭更新窗口">✕</button>
           </div>
           <div class="updmeta">当前 v{currentVersion || '…'} · 最新 v{update.version}</div>
-          {#if installKind === 'portable'}
-            <div class="updhint">{PORTABLE_UPDATE_HINT}</div>
+          {#if installKind === 'portable' || installKind === 'other'}
+            <div class="updhint">{installKind === 'other' ? OTHER_UPDATE_HINT : PORTABLE_UPDATE_HINT}</div>
           {/if}
           <pre class="updnotes">{update.notes || '（此版本没有更新说明）'}</pre>
           {#if autoMsg}<div class="supd">{autoMsg}</div>{/if}
@@ -1580,8 +1584,8 @@
           {/if}
           <div class="updacts">
             <button disabled={autoUpdating} onclick={openReleasePage}>手动下载</button>
-            <button disabled={autoUpdating || installKind === 'portable'}
-                    title={installKind === 'portable' ? PORTABLE_UPDATE_HINT : '下载安装包并自动安装'}
+            <button disabled={autoUpdating || installKind === 'portable' || installKind === 'other'}
+                    title={installKind === 'other' ? OTHER_UPDATE_HINT : installKind === 'portable' ? PORTABLE_UPDATE_HINT : '下载安装包并自动安装'}
                     onclick={autoUpdate}>{autoUpdating ? '更新中…' : '自动更新'}</button>
             <span class="spacer"></span>
             <button disabled={autoUpdating} onclick={skipThisVersion}>忽略此版本</button>
