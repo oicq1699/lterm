@@ -918,6 +918,43 @@ pub async fn preview_core(sftp: &SftpSession, path: &str) -> Result<PreviewPaylo
     Ok(preview_payload("text", data, None, size, mtime, mode, truncated, hint))
 }
 
+/// 把前端编辑后的文本按指定编码编码回字节。legacy 编码由 encoding_rs 处理，
+/// 出现无法表示的字符时直接报错，避免静默替换成 &#…; 或问号。
+fn encode_text(text: &str, encoding: &str, bom: bool) -> Result<Vec<u8>, String> {
+    match encoding {
+        "utf-8" => {
+            let mut out = Vec::with_capacity(text.len() + 3);
+            if bom {
+                out.extend_from_slice(&[0xef, 0xbb, 0xbf]);
+            }
+            out.extend_from_slice(text.as_bytes());
+            Ok(out)
+        }
+        "utf-16le" | "utf-16be" => {
+            let le = encoding == "utf-16le";
+            let mut out = Vec::with_capacity(text.len() * 2 + 2);
+            if bom {
+                let prefix: [u8; 2] = if le { [0xff, 0xfe] } else { [0xfe, 0xff] };
+                out.extend_from_slice(&prefix);
+            }
+            for u in text.encode_utf16() {
+                let b = if le { u.to_le_bytes() } else { u.to_be_bytes() };
+                out.extend_from_slice(&b);
+            }
+            Ok(out)
+        }
+        _ => {
+            let enc = encoding_rs::Encoding::for_label(encoding.as_bytes())
+                .ok_or_else(|| format!("不支持的编码: {encoding}"))?;
+            let (out, _, had_errors) = enc.encode(text);
+            if had_errors {
+                return Err(format!("所选编码 {encoding} 无法表示部分字符，请改用 UTF-8 或 GB18030"));
+            }
+            Ok(out.into_owned())
+        }
+    }
+}
+
 /// 覆盖写入远端文本文件；`expect_mtime/expect_size` 是读取预览时的快照，
 /// 不一致且未 `force` 时返回冲突，交由前端决定覆盖还是重新加载。
 pub async fn save_text_core(
@@ -1212,12 +1249,14 @@ pub async fn sftp_preview_save(
     registry: State<'_, Mutex<SftpRegistry>>,
     sid: String,
     path: String,
-    data: String,
+    text: String,
+    encoding: String,
+    bom: bool,
     expect_mtime: u64,
     expect_size: u64,
     force: bool,
 ) -> Result<SaveOutcome, String> {
-    let bytes = B64.decode(data.as_bytes()).map_err(|e| format!("保存内容解码失败: {e}"))?;
+    let bytes = encode_text(&text, &encoding, bom)?;
     let tx = job_tx(&registry, &sid)?;
     let (r, rx) = oneshot::channel();
     tx.send(SftpJob::SaveText { path, data: bytes, expect_mtime, expect_size, force, reply: r })
@@ -1820,7 +1859,7 @@ pub fn open_with_editor(
 
 #[cfg(test)]
 mod tests {
-    use super::{bom_encoding, ext_lower, image_mime, local_list, local_mkdir, looks_binary, trim_incomplete_utf8};
+    use super::{bom_encoding, encode_text, ext_lower, image_mime, local_list, local_mkdir, looks_binary, trim_incomplete_utf8};
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -1877,6 +1916,21 @@ mod tests {
         assert_eq!(ext_lower("/var/log/x.TXT"), "txt");
         assert_eq!(ext_lower("/home/u/.bashrc"), "");
         assert_eq!(ext_lower("/home/u/a.tar.gz"), "gz");
+    }
+
+    #[test]
+    fn encode_text_handles_utf_bom_and_legacy() {
+        assert_eq!(encode_text("hi", "utf-8", false).unwrap(), b"hi");
+        assert_eq!(encode_text("hi", "utf-8", true).unwrap(), &[0xef, 0xbb, 0xbf, b'h', b'i']);
+        assert_eq!(encode_text("hi", "utf-16le", true).unwrap(), &[0xff, 0xfe, b'h', 0, b'i', 0]);
+        assert_eq!(encode_text("hi", "utf-16be", false).unwrap(), &[0, b'h', 0, b'i']);
+        // “中文” 的 GBK 编码
+        assert_eq!(encode_text("中文", "gbk", false).unwrap(), &[0xd6, 0xd0, 0xce, 0xc4]);
+        // GBK 表示不了 emoji，应报错而不是静默替换
+        assert!(encode_text("😀", "gbk", false).is_err());
+        // GB18030 覆盖全部 Unicode
+        assert!(encode_text("😀", "gb18030", false).is_ok());
+        assert!(encode_text("hi", "not-a-real-encoding", false).is_err());
     }
 
     #[test]

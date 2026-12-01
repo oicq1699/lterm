@@ -17,8 +17,9 @@
     encoding_hint: string | null;
   };
   type SaveOutcome = { conflict: boolean; size: number; mtime: number };
-  type Encoding = 'utf-8' | 'utf-8-bom' | 'utf-16le' | 'utf-16be' | 'gbk' | 'lossy';
-  type Decoded = { text: string; enc: Encoding };
+  type Encoding = 'utf-8' | 'utf-8-bom' | 'gbk' | 'gb18030' | 'shift_jis' | 'big5' | 'windows-1252' | 'utf-16le' | 'utf-16be' | 'lossy';
+  type EncChoice = 'auto' | Exclude<Encoding, 'lossy'>;
+  type Decoded = { text: string; enc: Encoding; bom: boolean };
 
   let payload = $state<Payload | null>(null);
   let loading = $state(false);
@@ -27,10 +28,14 @@
   let imgFailed = $state(false);
   let copied = $state(false);
 
+  let selectedEncoding = $state<EncChoice>('auto');
+  let lastPath = '';
+
   let editing = $state(false);
   let draft = $state('');
   let editOriginal = $state('');
   let editEol = $state('\n');
+  let editEncoding = $state<Encoding>('utf-8');
   let editBom = $state(false);
   let saving = $state(false);
   let saveError = $state('');
@@ -46,31 +51,75 @@
     return out;
   }
 
-  function decodeText(bytes: Uint8Array, hint: string | null): Decoded {
-    const tryDecode = (label: string, fatal = false): string | null => {
-      try { return new TextDecoder(label, { fatal }).decode(bytes); } catch { return null; }
-    };
+  function tryDecodeBytes(bytes: Uint8Array, label: string, fatal = false): string | null {
+    try { return new TextDecoder(label, { fatal }).decode(bytes); } catch { return null; }
+  }
+
+  function startsWith(bytes: Uint8Array, prefix: number[]): boolean {
+    return prefix.every((b, i) => bytes[i] === b);
+  }
+
+  function decodeAuto(bytes: Uint8Array, hint: string | null): Decoded {
     if (hint === 'utf-16le' || hint === 'utf-16be') {
-      const s = tryDecode(hint);
-      if (s !== null) return { text: s, enc: hint };
+      const s = tryDecodeBytes(bytes, hint);
+      if (s !== null) return { text: s, enc: hint, bom: true };
     }
-    if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-      const s = tryDecode('utf-8');
-      if (s !== null) return { text: s, enc: 'utf-8-bom' };
+    if (startsWith(bytes, [0xef, 0xbb, 0xbf])) {
+      const s = tryDecodeBytes(bytes, 'utf-8');
+      if (s !== null) return { text: s, enc: 'utf-8-bom', bom: true };
     }
-    if (bytes[0] === 0xff && bytes[1] === 0xfe) {
-      const s = tryDecode('utf-16le');
-      if (s !== null) return { text: s, enc: 'utf-16le' };
+    if (startsWith(bytes, [0xff, 0xfe])) {
+      const s = tryDecodeBytes(bytes, 'utf-16le');
+      if (s !== null) return { text: s, enc: 'utf-16le', bom: true };
     }
-    if (bytes[0] === 0xfe && bytes[1] === 0xff) {
-      const s = tryDecode('utf-16be');
-      if (s !== null) return { text: s, enc: 'utf-16be' };
+    if (startsWith(bytes, [0xfe, 0xff])) {
+      const s = tryDecodeBytes(bytes, 'utf-16be');
+      if (s !== null) return { text: s, enc: 'utf-16be', bom: true };
     }
-    const utf8 = tryDecode('utf-8', true);
-    if (utf8 !== null) return { text: utf8, enc: 'utf-8' };
-    const gbk = tryDecode('gbk');
-    if (gbk !== null) return { text: gbk, enc: 'gbk' };
-    return { text: new TextDecoder().decode(bytes), enc: 'lossy' };
+    const utf8 = tryDecodeBytes(bytes, 'utf-8', true);
+    if (utf8 !== null) return { text: utf8, enc: 'utf-8', bom: false };
+    const gbk = tryDecodeBytes(bytes, 'gbk');
+    if (gbk !== null) return { text: gbk, enc: 'gbk', bom: false };
+    return { text: new TextDecoder().decode(bytes), enc: 'lossy', bom: false };
+  }
+
+  type ManualSpec = { label: string; enc: Encoding; bom: boolean | 'preserve' };
+  const MANUAL: Record<Exclude<EncChoice, 'auto'>, ManualSpec> = {
+    'utf-8': { label: 'utf-8', enc: 'utf-8', bom: false },
+    'utf-8-bom': { label: 'utf-8', enc: 'utf-8-bom', bom: true },
+    'gbk': { label: 'gbk', enc: 'gbk', bom: false },
+    'gb18030': { label: 'gb18030', enc: 'gb18030', bom: false },
+    'shift_jis': { label: 'shift_jis', enc: 'shift_jis', bom: false },
+    'big5': { label: 'big5', enc: 'big5', bom: false },
+    'windows-1252': { label: 'windows-1252', enc: 'windows-1252', bom: false },
+    'utf-16le': { label: 'utf-16le', enc: 'utf-16le', bom: 'preserve' },
+    'utf-16be': { label: 'utf-16be', enc: 'utf-16be', bom: 'preserve' },
+  };
+
+  function decodeManual(bytes: Uint8Array, choice: Exclude<EncChoice, 'auto'>): Decoded {
+    const spec = MANUAL[choice];
+    const text = tryDecodeBytes(bytes, spec.label);
+    if (text === null) return { text: new TextDecoder().decode(bytes), enc: 'lossy', bom: false };
+    let bom = spec.bom;
+    if (bom === 'preserve') {
+      bom = choice === 'utf-16le' ? startsWith(bytes, [0xff, 0xfe]) : startsWith(bytes, [0xfe, 0xff]);
+    }
+    return { text, enc: spec.enc, bom };
+  }
+
+  function encLabel(e: Encoding): string {
+    switch (e) {
+      case 'utf-8': return 'UTF-8';
+      case 'utf-8-bom': return 'UTF-8 BOM';
+      case 'gbk': return 'GBK';
+      case 'gb18030': return 'GB18030';
+      case 'shift_jis': return 'Shift-JIS';
+      case 'big5': return 'Big5';
+      case 'windows-1252': return 'Latin-1';
+      case 'utf-16le': return 'UTF-16LE';
+      case 'utf-16be': return 'UTF-16BE';
+      default: return '未知编码';
+    }
   }
 
   async function load(p: string) {
@@ -97,25 +146,24 @@
   $effect(() => {
     const p = path;
     void nonce;
+    if (p !== lastPath) {
+      lastPath = p;
+      selectedEncoding = 'auto';
+    }
     if (p) void load(p);
   });
 
   const decoded = $derived.by((): Decoded => {
-    if (payload?.kind !== 'text') return { text: '', enc: 'utf-8' };
-    return decodeText(b64Bytes(payload.data), payload.encoding_hint);
+    if (payload?.kind !== 'text') return { text: '', enc: 'utf-8', bom: false };
+    const bytes = b64Bytes(payload.data);
+    return selectedEncoding === 'auto' ? decodeAuto(bytes, payload.encoding_hint) : decodeManual(bytes, selectedEncoding);
   });
   const text = $derived(decoded.text);
-  const editable = $derived(
-    payload?.kind === 'text' && !payload.truncated && (decoded.enc === 'utf-8' || decoded.enc === 'utf-8-bom'),
-  );
+  const editable = $derived(payload?.kind === 'text' && !payload.truncated && decoded.enc !== 'lossy');
   const dirty = $derived(editing && draft !== editOriginal);
-
-  const encodingLabel = $derived(
-    decoded.enc === 'utf-8-bom' ? 'UTF-8 BOM'
-      : decoded.enc === 'utf-8' ? 'UTF-8'
-      : decoded.enc === 'gbk' ? 'GBK'
-      : decoded.enc === 'utf-16le' ? 'UTF-16LE'
-      : decoded.enc === 'utf-16be' ? 'UTF-16BE' : '非 UTF-8',
+  const encodingLabel = $derived(encLabel(decoded.enc));
+  const editEncLabel = $derived(
+    editEncoding === 'utf-8-bom' ? 'UTF-8 BOM' : `${encLabel(editEncoding)}${editBom ? ' BOM' : ''}`,
   );
 
   function countLines(s: string): number {
@@ -157,7 +205,8 @@
   function startEdit() {
     if (!editable) return;
     editEol = text.includes('\r\n') ? '\r\n' : '\n';
-    editBom = decoded.enc === 'utf-8-bom';
+    editEncoding = decoded.enc;
+    editBom = decoded.bom;
     draft = text.replace(/\r\n/g, '\n');
     editOriginal = draft;
     conflict = null;
@@ -174,26 +223,6 @@
     saveError = '';
   }
 
-  function draftBytes(): Uint8Array {
-    let s = draft;
-    if (editEol === '\r\n') s = s.replace(/\n/g, '\r\n');
-    const body = new TextEncoder().encode(s);
-    if (!editBom) return body;
-    const out = new Uint8Array(body.length + 3);
-    out.set([0xef, 0xbb, 0xbf], 0);
-    out.set(body, 3);
-    return out;
-  }
-
-  function toB64(bytes: Uint8Array): string {
-    let bin = '';
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-    }
-    return btoa(bin);
-  }
-
   async function doSave(force: boolean) {
     const p = payload;
     if (!p || saving) return;
@@ -201,10 +230,15 @@
     saveError = '';
     conflict = null;
     try {
+      let out = draft;
+      if (editEol === '\r\n') out = out.replace(/\n/g, '\r\n');
+      const encForSave = editEncoding === 'utf-8-bom' ? 'utf-8' : editEncoding;
       const r = await invoke<SaveOutcome>('sftp_preview_save', {
         sid,
         path,
-        data: toB64(draftBytes()),
+        text: out,
+        encoding: encForSave,
+        bom: editBom,
         expectMtime: p.mtime,
         expectSize: p.size ?? 0,
         force,
@@ -245,14 +279,29 @@
         <span>{fmtMode(payload.mode)}</span>
         {#if payload.kind === 'text' && languageFor(path)}<span>{languageFor(path)}</span>{/if}
         {#if payload.kind === 'text' && !editable}
-          <span class="ro" title="只有 UTF-8 且未截断的文本可以在应用内编辑">
-            {payload.truncated ? '过大 · 只读' : `${encodingLabel} · 只读`}
+          <span class="ro" title="只有未截断且能按所选编码解码的文本可以编辑">
+            {payload.truncated ? '过大 · 只读' : '编码不可用 · 只读'}
           </span>
         {/if}
         {#if saveNote}<span class="saved">{saveNote}</span>{/if}
       </div>
     {/if}
     <div class="ops">
+      {#if payload?.kind === 'text'}
+        <select class="encsel" bind:value={selectedEncoding}
+                title="文本编码：自动判断错误时可手动切换，切换后按该编码重新显示" aria-label="文本编码">
+          <option value="auto">自动（{encodingLabel}）</option>
+          <option value="utf-8">UTF-8</option>
+          <option value="utf-8-bom">UTF-8 BOM</option>
+          <option value="gbk">GBK</option>
+          <option value="gb18030">GB18030</option>
+          <option value="shift_jis">Shift-JIS</option>
+          <option value="big5">Big5</option>
+          <option value="windows-1252">Latin-1</option>
+          <option value="utf-16le">UTF-16LE</option>
+          <option value="utf-16be">UTF-16BE</option>
+        </select>
+      {/if}
       {#if editable}
         <button class="primary" onclick={startEdit} title="在应用内编辑（仅 UTF-8）">编辑</button>
       {/if}
@@ -262,7 +311,7 @@
         </button>
       {/if}
       <button onclick={() => void copyPath()}>{copied ? '已复制' : '复制路径'}</button>
-      <button onclick={() => void load(path)} title="重新读取">⟳</button>
+      <button onclick={() => void load(path)} title="按当前编码重新读取">⟳</button>
     </div>
   </div>
 
@@ -310,7 +359,7 @@
           <div class="hpath" title={path}>{path}</div>
         </div>
         <div class="editstate">
-          {dirty ? '有未保存修改' : '未修改'} · {editBom ? 'UTF-8 BOM' : 'UTF-8'} · {editEol === '\r\n' ? 'CRLF' : 'LF'}
+          {dirty ? '有未保存修改' : '未修改'} · {editEncLabel} · {editEol === '\r\n' ? 'CRLF' : 'LF'}
         </div>
         <div class="ops">
           <button class="primary" disabled={saving || !dirty || !!conflict} onclick={() => void doSave(false)}>
@@ -345,7 +394,7 @@
   .titles { min-width: 0; flex: 1; }
   .hname { color: #eee; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .hpath { color: #777; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
-  .chips { display: flex; gap: 10px; color: #888; font-size: 12px; flex-shrink: 0; }
+  .chips { display: flex; gap: 10px; color: #888; font-size: 12px; flex-shrink: 1; min-width: 0; overflow: hidden; }
   .chips .ro { color: #e6a23c; }
   .chips .saved { color: #7cc47f; }
   .ops { display: flex; gap: 6px; flex-shrink: 0; }
@@ -354,6 +403,7 @@
   .ops button.primary { border-color: #4c8bf5; background: #233a5c; color: #cfe1ff; }
   .ops button:disabled { opacity: .5; cursor: default; }
   .ops button:disabled:hover { border-color: #3a3a3a; color: #bbb; }
+  .ops .encsel { background: #232323; border: 1px solid #3a3a3a; color: #bbb; border-radius: 5px; padding: 3px 4px; font-size: 12px; max-width: 130px; }
   .body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .msg { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: #888; font-size: 13px; }
   .msg.err { color: #e57373; }
