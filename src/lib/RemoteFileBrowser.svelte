@@ -17,6 +17,7 @@
   type SearchHit = { path: string; name: string; size: number; line: number | null; snippet: string | null };
   type SearchOutcome = { hits: SearchHit[]; truncated: boolean; scanned: number; skipped: number };
   type SearchMode = 'name' | 'text';
+  type FileTab = { id: number; path: string; name: string; line?: number };
 
   const MAX_ROWS_PER_DIR = 3000;
   const MAX_DEPTH = 32;
@@ -27,14 +28,16 @@
   const expanded = new SvelteSet<string>();
   const loading = new SvelteSet<string>();
   let activePath = $state<string | null>(null);
-  let selectedPath = $state<string | null>(null);
-  let selectedName = $state('');
+  let fileTabs = $state<FileTab[]>([]);
+  let activeTabId = $state<number | null>(null);
+  let nextTabId = 1;
+  let ftabsEl: HTMLDivElement | undefined = $state();
+  const activeFileTab = $derived(fileTabs.find((t) => t.id === activeTabId) ?? null);
   let homePath = $state<string | null>(null);
   let ready = $state(false);
   let fatal = $state('');
   let previewNonce = $state(0);
   let fileEditing = $state(false);
-  let jumpLine = $state<number | undefined>(undefined);
 
   let searchOpen = $state(false);
   let searchMode = $state<SearchMode>('name');
@@ -42,6 +45,10 @@
   let searchPath = $state('/');
   let searchFilter = $state('');
   let searchBinary = $state(false);
+  let searchCase = $state(false);
+  let searchWhole = $state(false);
+  let searchEncoding = $state('utf-8');
+  let searchSel = $state('');
   let searching = $state(false);
   let searchDone = $state(false);
   let searchError = $state('');
@@ -51,6 +58,17 @@
   let searchSkipped = $state(0);
   let searchInputEl: HTMLInputElement | undefined = $state();
   let searchSeq = 0;
+  const expandedGroups = new SvelteSet<string>();
+
+  const hitGroups = $derived.by(() => {
+    const map = new Map<string, { path: string; name: string; size: number; hits: SearchHit[] }>();
+    for (const h of searchHits) {
+      const g = map.get(h.path);
+      if (g) g.hits.push(h);
+      else map.set(h.path, { path: h.path, name: h.name, size: h.size, hits: [h] });
+    }
+    return [...map.values()];
+  });
 
   function noteRow(parent: string, depth: number, text: string): Row {
     return { path: `${parent}#note`, name: text, depth, isDir: false, isLink: false, note: text };
@@ -177,14 +195,51 @@
   function onRow(row: Row) {
     if (fileEditing || row.note) return;
     if (row.path === '/') return;
-    jumpLine = undefined;
     activePath = row.path;
     if (row.isDir) {
       void toggle(row.path);
       return;
     }
-    selectedPath = row.path;
-    selectedName = row.name;
+    openFile(row.path, row.name);
+  }
+
+  function openFile(path: string, name: string, line?: number) {
+    const existing = fileTabs.find((t) => t.path === path);
+    if (existing) {
+      existing.line = line;
+      activeTabId = existing.id;
+    } else {
+      const tab: FileTab = { id: nextTabId++, path, name, line };
+      fileTabs = [...fileTabs, tab];
+      activeTabId = tab.id;
+    }
+    activePath = path;
+    const id = activeTabId;
+    requestAnimationFrame(() => {
+      ftabsEl?.querySelector<HTMLElement>(`[data-ftab="${id}"]`)?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    });
+  }
+
+  function activateTab(id: number) {
+    if (fileEditing && id !== activeTabId) return;
+    activeTabId = id;
+    const t = fileTabs.find((x) => x.id === id);
+    if (t) activePath = t.path;
+  }
+
+  function closeFileTab(id: number) {
+    if (fileEditing) return;
+    const idx = fileTabs.findIndex((t) => t.id === id);
+    if (idx < 0) return;
+    const next = [...fileTabs];
+    next.splice(idx, 1);
+    fileTabs = next;
+    if (activeTabId === id) {
+      const nid = next[Math.min(idx, next.length - 1)]?.id ?? null;
+      activeTabId = nid;
+      const nt = next.find((t) => t.id === nid);
+      if (nt) activePath = nt.path;
+    }
   }
 
   async function refresh() {
@@ -221,7 +276,8 @@
   function currentSearchDir(): string {
     const active = rows.find((r) => r.path === activePath);
     if (active?.isDir) return active.path;
-    if (selectedPath) return parentDirOf(selectedPath);
+    const tabPath = activeFileTab?.path;
+    if (tabPath) return parentDirOf(tabPath);
     if (activePath) return parentDirOf(activePath);
     return '/';
   }
@@ -240,6 +296,8 @@
     searchScanned = 0;
     searchSkipped = 0;
     searchTruncated = false;
+    searchSel = '';
+    expandedGroups.clear();
     await tick();
     searchInputEl?.focus();
     searchInputEl?.select();
@@ -262,6 +320,8 @@
     searchScanned = 0;
     searchSkipped = 0;
     searchTruncated = false;
+    searchSel = '';
+    expandedGroups.clear();
   }
 
   async function runSearch() {
@@ -275,17 +335,27 @@
     searchTruncated = false;
     searchScanned = 0;
     searchSkipped = 0;
+    searchSel = '';
+    expandedGroups.clear();
     try {
       const root = searchPath.trim() || '/';
       const r = searchMode === 'name'
-        ? await invoke<SearchOutcome>('sftp_search_files', { sid, root, query: q })
-        : await invoke<SearchOutcome>('sftp_search_text', { sid, root, query: q, filter: searchFilter, includeBinary: searchBinary });
+        ? await invoke<SearchOutcome>('sftp_search_files', {
+            sid, root, query: q, caseSensitive: searchCase, wholeMatch: searchWhole,
+          })
+        : await invoke<SearchOutcome>('sftp_search_text', {
+            sid, root, query: q, filter: searchFilter, includeBinary: searchBinary,
+            caseSensitive: searchCase, wholeMatch: searchWhole, encoding: searchEncoding,
+          });
       if (my !== searchSeq) return;
       searchHits = r.hits;
       searchTruncated = r.truncated;
       searchScanned = r.scanned;
       searchSkipped = r.skipped;
       searchDone = true;
+      if (searchMode === 'text') {
+        for (const h of r.hits) expandedGroups.add(h.path);
+      }
     } catch (e) {
       if (my === searchSeq) {
         searchError = String(e);
@@ -296,20 +366,24 @@
     }
   }
 
+  function toggleGroup(path: string) {
+    if (expandedGroups.has(path)) expandedGroups.delete(path);
+    else expandedGroups.add(path);
+  }
+
   function openHit(h: SearchHit) {
-    searchOpen = false;
-    searching = false;
-    searchSeq++;
-    selectedPath = h.path;
-    selectedName = h.name;
-    activePath = h.path;
-    jumpLine = h.line ?? undefined;
-    previewNonce++;
+    openFile(h.path, h.name, h.line ?? undefined);
+    // 结果只有一个时才顺手关窗，多个结果保持打开方便继续点
+    if (searchHits.length <= 1) {
+      searchOpen = false;
+      searching = false;
+      searchSeq++;
+    }
   }
 
   function onSearchKeydown(e: KeyboardEvent) {
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
-      if (fileEditing) return; // 编辑中把 Ctrl+F 让给 CodeMirror 自己的搜索
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+      if (fileEditing) return; // 编辑中不抢按键
       e.preventDefault();
       if (searchOpen) {
         searchInputEl?.focus();
@@ -333,7 +407,7 @@
   <aside class="side" class:locked={fileEditing} inert={fileEditing}>
     <div class="side-head">
       <span class="ttl">远程文件</span>
-      <button title="搜索文件/文本 (Ctrl+F)" disabled={fileEditing} onclick={() => void openSearch()}>🔍</button>
+      <button title="搜索文件/文本 (Ctrl+Shift+F)" disabled={fileEditing} onclick={() => void openSearch()}>🔍</button>
       {#if homePath}
         <button title="定位到主目录" disabled={fileEditing} onclick={() => void scrollToPath(homePath ?? '/')}>~</button>
       {/if}
@@ -373,9 +447,28 @@
     {/if}
   </aside>
   <main class="main">
-    <FilePreview {sid} path={selectedPath ?? ''} name={selectedName} nonce={previewNonce} line={jumpLine}
-                 onSaved={(p) => void refreshParentDir(p)}
-                 onEditingChange={(v) => (fileEditing = v)} />
+    {#if fileTabs.length}
+      <div class="ftabs" bind:this={ftabsEl}>
+        {#each fileTabs as t (t.id)}
+          <div class="ftab" class:active={t.id === activeTabId} data-ftab={t.id}>
+            <button class="ftab-main" disabled={fileEditing && t.id !== activeTabId}
+                    onclick={() => activateTab(t.id)} title={t.path}>
+              <span class="ftab-name">{t.name}</span>
+            </button>
+            <button class="ftab-x" disabled={fileEditing} onclick={() => closeFileTab(t.id)}
+                    aria-label={`关闭 ${t.name}`}>×</button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+    {#if activeFileTab}
+      <FilePreview {sid} path={activeFileTab.path} name={activeFileTab.name} line={activeFileTab.line}
+                   nonce={previewNonce}
+                   onSaved={(p) => void refreshParentDir(p)}
+                   onEditingChange={(v) => (fileEditing = v)} />
+    {:else}
+      <FilePreview {sid} path="" name="" />
+    {/if}
   </main>
 
   {#if searchOpen}
@@ -409,8 +502,24 @@
                    aria-label="文件名过滤"
                    onkeydown={(e) => { if (e.key === 'Enter') void runSearch(); }} />
           </label>
+          <label>编码
+            <select class="senc" bind:value={searchEncoding} aria-label="文本编码">
+              <option value="utf-8">UTF-8</option>
+              <option value="gbk">GBK</option>
+              <option value="gb18030">GB18030</option>
+              <option value="shift_jis">Shift-JIS</option>
+              <option value="big5">Big5</option>
+              <option value="windows-1252">Latin-1</option>
+              <option value="utf-16le">UTF-16LE</option>
+              <option value="utf-16be">UTF-16BE</option>
+            </select>
+          </label>
           <label class="ck2"><input type="checkbox" bind:checked={searchBinary} /> 包含二进制文件</label>
         {/if}
+        <label class="ck2"><input type="checkbox" bind:checked={searchCase} /> 区分大小写</label>
+        <label class="ck2" title={searchMode === 'name' ? '文件名与关键词完全相等' : '按整词匹配'}>
+          <input type="checkbox" bind:checked={searchWhole} /> 完整匹配
+        </label>
       </div>
       <div class="searchstatus">
         {#if searching}
@@ -419,27 +528,59 @@
           <span class="serr">{searchError}</span>
         {:else if searchDone}
           <span>
-            {searchHits.length ? `${searchHits.length} 个文件` : '没有匹配结果'}
+            {#if searchHits.length}
+              {searchMode === 'text' ? `${searchHits.length} 处匹配 · ${hitGroups.length} 个文件` : `${searchHits.length} 个文件`}
+            {:else}没有匹配结果{/if}
             · 扫描 {searchScanned} 项{searchSkipped ? ` · 跳过 ${searchSkipped}` : ''}{searchTruncated ? ' · 达到上限，结果可能不完整' : ''}
           </span>
         {:else}
-          <span>输入关键词后回车搜索；文本搜索不区分大小写、每个文件只显示首次命中，默认跳过二进制文件</span>
+          <span>
+            {searchMode === 'name'
+              ? 'Ctrl+Shift+F 打开；双击文件打开；可切换区分大小写/完整匹配'
+              : 'Ctrl+Shift+F 打开；点击行号打开并跳转；默认 UTF-8、跳过二进制文件'}
+          </span>
         {/if}
       </div>
       <div class="searchlist">
-        {#each searchHits as h (h.path + ':' + (h.line ?? 0))}
-          <button type="button" class="hit" onclick={() => openHit(h)} title={h.path}>
-            <span class="hicon">📄</span>
-            <span class="hmain">
-              <span class="hname">{h.name}</span>
-              <span class="hpath">{h.path}</span>
-              {#if h.line != null && h.snippet != null}
-                <span class="hline">行 {h.line}: <span class="hsnip">{h.snippet || '（空行）'}</span></span>
+        {#if searchMode === 'name'}
+          {#each searchHits as h (h.path)}
+            <button type="button" class="hit" class:sel={searchSel === h.path}
+                    onclick={() => (searchSel = h.path)}
+                    ondblclick={() => openHit(h)}
+                    title={`双击打开：${h.path}`}>
+              <span class="hicon">📄</span>
+              <span class="hmain">
+                <span class="hname">{h.name}</span>
+                <span class="hpath">{h.path}</span>
+              </span>
+              <span class="hsz">{fmtSearchSize(h.size)}</span>
+            </button>
+          {/each}
+        {:else}
+          {#each hitGroups as g (g.path)}
+            <div class="grp">
+              <button type="button" class="ghead" onclick={() => toggleGroup(g.path)} title={g.path}>
+                <span class="tw">{expandedGroups.has(g.path) ? '▾' : '▸'}</span>
+                <span class="hicon">📄</span>
+                <span class="hmain">
+                  <span class="hname">{g.name}</span>
+                  <span class="hpath">{g.path}</span>
+                </span>
+                <span class="hcount">{g.hits.length} 处</span>
+                <span class="hsz">{fmtSearchSize(g.size)}</span>
+              </button>
+              {#if expandedGroups.has(g.path)}
+                {#each g.hits as h (h.path + ':' + (h.line ?? 0))}
+                  <button type="button" class="hit line" onclick={() => openHit(h)}
+                          title={`点击打开并跳转到第 ${h.line} 行`}>
+                    <span class="hln">行 {h.line}</span>
+                    <span class="hsnip">{h.snippet || '（空行）'}</span>
+                  </button>
+                {/each}
               {/if}
-            </span>
-            <span class="hsz">{fmtSearchSize(h.size)}</span>
-          </button>
-        {/each}
+            </div>
+          {/each}
+        {/if}
       </div>
     </div>
   {/if}
@@ -471,6 +612,17 @@
   .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .lk { color: #8ab4f8; font-size: 11px; flex-shrink: 0; }
   .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .ftabs { display: flex; align-items: stretch; flex-shrink: 0; background: #181818; border-bottom: 1px solid #2a2a2a; overflow-x: auto; }
+  .ftabs::-webkit-scrollbar { display: none; }
+  .ftab { display: flex; align-items: center; border-right: 1px solid #262626; max-width: 210px; }
+  .ftab.active { background: #101010; box-shadow: inset 0 2px 0 0 #4fd6be; }
+  .ftab-main { display: flex; align-items: center; min-width: 0; padding: 5px 4px 5px 10px; background: none; border: none; color: #999; font: inherit; font-size: 12.5px; cursor: pointer; }
+  .ftab.active .ftab-main { color: #eee; }
+  .ftab-main:disabled { opacity: .5; cursor: default; }
+  .ftab-name { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ftab-x { background: none; border: none; color: #888; cursor: pointer; padding: 0 8px 0 2px; font-size: 12px; }
+  .ftab-x:hover:not(:disabled) { color: #fff; }
+  .ftab-x:disabled { color: #555; cursor: default; }
 
   .searchmask { position: fixed; inset: 0; z-index: 118; padding: 0; border: none; background: rgba(0, 0, 0, .55); cursor: default; }
   .searchdlg { position: fixed; z-index: 119; left: 50%; top: 8vh; transform: translateX(-50%); width: 780px; max-width: 94vw; max-height: 76vh;
@@ -494,6 +646,8 @@
   .spath { width: 320px; max-width: 42vw; padding: 4px 8px; background: #262626; border: 1px solid #444; border-radius: 5px; color: #eee; font-size: 12px; outline: none; }
   .sfilter { width: 220px; max-width: 34vw; padding: 4px 8px; background: #262626; border: 1px solid #444; border-radius: 5px; color: #eee; font-size: 12px; outline: none; }
   .spath:focus, .sfilter:focus { border-color: #8ab4f8; }
+  .senc { padding: 4px 6px; background: #262626; border: 1px solid #444; border-radius: 5px; color: #eee; font-size: 12px; outline: none; }
+  .senc:focus { border-color: #8ab4f8; }
   .ck2 { cursor: pointer; }
   .searchstatus { padding: 4px 12px 8px; color: #888; font-size: 12px; display: flex; align-items: center; gap: 6px; }
   .serr { color: #e57373; }
@@ -502,11 +656,18 @@
   .searchlist { flex: 1; min-height: 0; overflow-y: auto; padding: 0 6px 8px; }
   .hit { display: flex; align-items: flex-start; gap: 8px; width: 100%; text-align: left; background: none; border: none; color: #ccc; padding: 6px 8px; border-radius: 5px; cursor: pointer; }
   .hit:hover { background: #262626; }
+  .hit.sel { background: #22304a; }
   .hicon { flex-shrink: 0; }
   .hmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
   .hname { color: #ddd; font-size: 12.5px; }
   .hpath { color: #777; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .hline { color: #9fc4e8; font-size: 11.5px; font-family: ui-monospace, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .hsnip { color: #cfe1ff; }
+  .hit.line { align-items: center; padding-left: 36px; gap: 8px; }
+  .grp { margin-bottom: 2px; }
+  .ghead { display: flex; align-items: flex-start; gap: 6px; width: 100%; text-align: left; background: none; border: none; color: #ccc; padding: 6px 8px; border-radius: 5px; cursor: pointer; }
+  .ghead:hover { background: #262626; }
+  .ghead .tw { width: 12px; flex-shrink: 0; color: #888; }
+  .hcount { color: #8ab4f8; font-size: 11px; flex-shrink: 0; }
+  .hln { width: 54px; flex-shrink: 0; text-align: right; color: #8ab4f8; font-size: 11.5px; font-family: ui-monospace, monospace; }
+  .hsnip { flex: 1; min-width: 0; color: #cfe1ff; font-size: 11.5px; font-family: ui-monospace, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hsz { color: #777; font-size: 11px; flex-shrink: 0; }
 </style>

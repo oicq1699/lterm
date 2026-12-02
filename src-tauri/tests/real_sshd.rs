@@ -282,29 +282,48 @@ async fn real_sftp_search_files_and_text() {
     }
 
     put(&sftp, &tmp, &format!("{dir}/hello.txt"), "hello.txt", b"alpha\nneedle line\nomega\n").await;
+    put(&sftp, &tmp, &format!("{dir}/multi.txt"), "multi.txt", b"needle one\nno\nneedle two\n").await;
     put(&sftp, &tmp, &format!("{dir}/sub/inner.java"), "inner.java", b"class X { String s = \"needle\"; }\n").await;
     put(&sftp, &tmp, &format!("{dir}/skip.md"), "skip.md", b"needle in md\n").await;
     put(&sftp, &tmp, &format!("{dir}/blob.bin"), "blob.bin", b"\x00needle\x00").await;
+    // “中文命中\n” 的 GBK 字节
+    put(&sftp, &tmp, &format!("{dir}/gbk.txt"), "gbk.txt", &[0xd6, 0xd0, 0xce, 0xc4, 0xc3, 0xfc, 0xd6, 0xd0, 0x0a]).await;
 
-    let found = search_files_core(&sftp, &dir, "hello").await.unwrap();
+    let found = search_files_core(&sftp, &dir, "hello", false, false).await.unwrap();
     assert_eq!(found.hits.len(), 1);
     assert_eq!(found.hits[0].name, "hello.txt");
+    // 文件名匹配同样支持大小写与完整匹配
+    assert_eq!(search_files_core(&sftp, &dir, "HELLO", true, false).await.unwrap().hits.len(), 0);
+    assert_eq!(search_files_core(&sftp, &dir, "HELLO", false, false).await.unwrap().hits.len(), 1);
+    assert_eq!(search_files_core(&sftp, &dir, "hello", false, true).await.unwrap().hits.len(), 0);
+    assert_eq!(search_files_core(&sftp, &dir, "hello.txt", false, true).await.unwrap().hits.len(), 1);
+    assert_eq!(search_files_core(&sftp, &dir, "inner", false, false).await.unwrap().hits.len(), 1);
 
-    let found = search_files_core(&sftp, &dir, "inner").await.unwrap();
-    assert_eq!(found.hits.len(), 1);
-    assert_eq!(found.hits[0].name, "inner.java");
-
-    // 默认只搜文本 + 过滤 *.txt,*.java：skip.md 与二进制 blob.bin 应被排除
-    let found = search_text_core(&sftp, &dir, "needle", "*.txt,*.java", false).await.unwrap();
-    assert_eq!(found.hits.len(), 2, "应命中 hello.txt 与 inner.java");
+    // 默认只搜文本 + 过滤 *.txt,*.java：skip.md、gbk.txt 的 GBK 字节与二进制 blob.bin 都不应命中
+    let found = search_text_core(&sftp, &dir, "needle", "*.txt,*.java", false, false, false, "utf-8").await.unwrap();
+    assert_eq!(found.hits.len(), 4, "hello(1)+multi(2)+inner(1)");
     let hello = found.hits.iter().find(|h| h.name == "hello.txt").unwrap();
     assert_eq!(hello.line, Some(2));
     assert_eq!(hello.snippet.as_deref(), Some("needle line"));
-    let inner = found.hits.iter().find(|h| h.name == "inner.java").unwrap();
-    assert_eq!(inner.line, Some(1));
+    let multi: Vec<_> = found.hits.iter().filter(|h| h.name == "multi.txt").collect();
+    assert_eq!(multi.len(), 2, "同一文件的全部命中都要返回");
+    assert_eq!(multi[0].line, Some(1));
+    assert_eq!(multi[1].line, Some(3));
+    assert_eq!(found.hits.iter().filter(|h| h.name == "inner.java").count(), 1);
+
+    // 大小写 / 整词
+    assert_eq!(search_text_core(&sftp, &dir, "NEEDLE", "*.txt,*.java", false, true, false, "utf-8").await.unwrap().hits.len(), 0);
+    assert_eq!(search_text_core(&sftp, &dir, "need", "*.txt,*.java", false, false, true, "utf-8").await.unwrap().hits.len(), 0);
+    assert_eq!(search_text_core(&sftp, &dir, "needle", "*.txt,*.java", false, false, true, "utf-8").await.unwrap().hits.len(), 4);
+
+    // 指定 GBK 后可以搜到中文；按 UTF-8 解则搜不到
+    let gbk_hits = search_text_core(&sftp, &dir, "中文", "gbk.txt", false, false, false, "gbk").await.unwrap();
+    assert_eq!(gbk_hits.hits.len(), 1);
+    assert_eq!(gbk_hits.hits[0].line, Some(1));
+    assert_eq!(search_text_core(&sftp, &dir, "中文", "gbk.txt", false, false, false, "utf-8").await.unwrap().hits.len(), 0);
 
     // 显式包含二进制并只过滤 *.bin
-    let found = search_text_core(&sftp, &dir, "needle", "*.bin", true).await.unwrap();
+    let found = search_text_core(&sftp, &dir, "needle", "*.bin", true, false, false, "utf-8").await.unwrap();
     assert_eq!(found.hits.len(), 1);
     assert_eq!(found.hits[0].name, "blob.bin");
     assert_eq!(found.hits[0].line, Some(1));
