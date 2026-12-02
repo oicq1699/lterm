@@ -5,7 +5,7 @@
 //! 路径支持 ~ 写法，用来验证展开逻辑）。
 
 use lterm_lib::auth;
-use lterm_lib::sftp::{download_core, download_tree, preview_core, remote_list, remote_remove, save_text_core, upload_core, upload_tree};
+use lterm_lib::sftp::{download_core, download_tree, preview_core, remote_list, remote_remove, save_text_core, search_files_core, search_text_core, upload_core, upload_tree};
 use lterm_lib::store::{AuthMethod, ServerProfile};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use russh::client;
@@ -255,6 +255,62 @@ async fn real_sftp_preview_save_roundtrip() {
 
     remote_remove(&sftp, &dir, true).await.unwrap();
     tokio::fs::remove_file(&tmp).await.ok();
+}
+
+#[tokio::test]
+async fn real_sftp_search_files_and_text() {
+    if enabled().is_none() {
+        return;
+    }
+    let mut handle = connect_real().await;
+    let sftp = open_sftp(&mut handle).await;
+
+    let home = sftp.canonicalize(".").await.unwrap();
+    let dir = format!("{home}/lterm_search_test");
+    let _ = remote_remove(&sftp, &dir, true).await;
+    sftp.create_dir(&dir).await.unwrap();
+    sftp.create_dir(&format!("{dir}/sub")).await.unwrap();
+
+    let tmp = std::env::temp_dir().join(format!("lterm-search-{}", std::process::id()));
+    tokio::fs::create_dir_all(&tmp).await.unwrap();
+    async fn put(sftp: &SftpSession, tmp: &std::path::Path, remote: &str, name: &str, data: &[u8]) {
+        let local = tmp.join(name);
+        tokio::fs::write(&local, data).await.unwrap();
+        upload_core(sftp, &local.to_string_lossy(), remote, None, &mut |_, _| {})
+            .await
+            .unwrap();
+    }
+
+    put(&sftp, &tmp, &format!("{dir}/hello.txt"), "hello.txt", b"alpha\nneedle line\nomega\n").await;
+    put(&sftp, &tmp, &format!("{dir}/sub/inner.java"), "inner.java", b"class X { String s = \"needle\"; }\n").await;
+    put(&sftp, &tmp, &format!("{dir}/skip.md"), "skip.md", b"needle in md\n").await;
+    put(&sftp, &tmp, &format!("{dir}/blob.bin"), "blob.bin", b"\x00needle\x00").await;
+
+    let found = search_files_core(&sftp, &dir, "hello").await.unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].name, "hello.txt");
+
+    let found = search_files_core(&sftp, &dir, "inner").await.unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].name, "inner.java");
+
+    // 默认只搜文本 + 过滤 *.txt,*.java：skip.md 与二进制 blob.bin 应被排除
+    let found = search_text_core(&sftp, &dir, "needle", "*.txt,*.java", false).await.unwrap();
+    assert_eq!(found.hits.len(), 2, "应命中 hello.txt 与 inner.java");
+    let hello = found.hits.iter().find(|h| h.name == "hello.txt").unwrap();
+    assert_eq!(hello.line, Some(2));
+    assert_eq!(hello.snippet.as_deref(), Some("needle line"));
+    let inner = found.hits.iter().find(|h| h.name == "inner.java").unwrap();
+    assert_eq!(inner.line, Some(1));
+
+    // 显式包含二进制并只过滤 *.bin
+    let found = search_text_core(&sftp, &dir, "needle", "*.bin", true).await.unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].name, "blob.bin");
+    assert_eq!(found.hits[0].line, Some(1));
+
+    remote_remove(&sftp, &dir, true).await.unwrap();
+    tokio::fs::remove_dir_all(&tmp).await.ok();
 }
 
 #[tokio::test]

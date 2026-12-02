@@ -4,11 +4,11 @@
   import { languageDescFor } from './cmLanguage';
 
   type Props = {
-    sid: string; path: string; name: string; nonce?: number;
+    sid: string; path: string; name: string; nonce?: number; line?: number;
     onSaved?: (path: string) => void;
     onEditingChange?: (editing: boolean) => void;
   };
-  let { sid, path, name, nonce = 0, onSaved, onEditingChange }: Props = $props();
+  let { sid, path, name, nonce = 0, line, onSaved, onEditingChange }: Props = $props();
 
   type Payload = {
     kind: 'text' | 'image' | 'binary' | 'too_large';
@@ -357,7 +357,7 @@
       {:else if text.length === 0}
         <div class="msg">空文件</div>
       {:else}
-        <div class="cmwrap"><CodeEditor value={text} {path} readOnly /></div>
+        <div class="cmwrap"><CodeEditor value={text} {path} readOnly {line} /></div>
       {/if}
     {/if}
   </div>

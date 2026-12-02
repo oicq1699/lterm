@@ -7,8 +7,8 @@
   import { oneDark } from '@codemirror/theme-one-dark';
   import { languageDescFor } from './cmLanguage';
 
-  type Props = { value: string; path: string; readOnly?: boolean; onChange?: (v: string) => void };
-  let { value, path, readOnly = false, onChange }: Props = $props();
+  type Props = { value: string; path: string; readOnly?: boolean; onChange?: (v: string) => void; line?: number };
+  let { value, path, readOnly = false, onChange, line }: Props = $props();
 
   let host: HTMLDivElement | undefined = $state();
   let ready = $state(false);
@@ -64,6 +64,17 @@
     if (ed.state.doc.toString() !== v) {
       ed.dispatch({ changes: { from: 0, to: ed.state.doc.length, insert: v } });
     }
+  });
+
+  // 搜索结果跳转：滚到指定行并落一个光标
+  $effect(() => {
+    const ln = line;
+    void ready;
+    const ed = view;
+    if (!ed || !ln) return;
+    const l = Math.max(1, Math.min(Math.round(ln), ed.state.doc.lines));
+    const pos = ed.state.doc.line(l).from;
+    ed.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: 'center' }) });
   });
 
   onDestroy(() => {

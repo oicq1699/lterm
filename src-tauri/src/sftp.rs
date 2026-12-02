@@ -19,6 +19,12 @@ const PREVIEW_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 const PREVIEW_SNIFF_BYTES: usize = 8192;
 /// 内置编辑保存上限：预览本身只开放 1 MiB，留足增长余量但挡住误操作。
 const MAX_SAVE_BYTES: usize = 4 * 1024 * 1024;
+/// 递归搜索上限：防止在 / 或大仓库上把 SFTP 拖死
+const SEARCH_MAX_HITS: usize = 500;
+const SEARCH_MAX_ENTRIES: u64 = 20000;
+const SEARCH_MAX_FILES: u64 = 1000;
+const SEARCH_MAX_DEPTH: usize = 32;
+const SEARCH_MAX_FILE_BYTES: u64 = 1024 * 1024;
 const EDIT_STATUS_EVENT: &str = "sftp-edit-status";
 const DISCONNECTED_MSG: &str = "SFTP 连接已断开";
 
@@ -43,6 +49,27 @@ pub struct SaveOutcome {
     pub conflict: bool,
     pub size: u64,
     pub mtime: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct SearchHit {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    /// 文本内容搜索时为首次命中的行号（1 起）
+    pub line: Option<u32>,
+    /// 首次命中的整行（截断到 200 字符）
+    pub snippet: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct SearchOutcome {
+    pub hits: Vec<SearchHit>,
+    /// 达到条数/条目/文件/深度上限，或跳过了超大文件
+    pub truncated: bool,
+    pub scanned: u64,
+    /// 无权限等被跳过的目录/文件数
+    pub skipped: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -228,6 +255,18 @@ pub enum SftpJob {
         force: bool,
         reply: oneshot::Sender<Result<SaveOutcome, String>>,
     },
+    SearchFiles {
+        root: String,
+        query: String,
+        reply: oneshot::Sender<Result<SearchOutcome, String>>,
+    },
+    SearchText {
+        root: String,
+        query: String,
+        filter: String,
+        include_binary: bool,
+        reply: oneshot::Sender<Result<SearchOutcome, String>>,
+    },
 }
 
 #[derive(Default)]
@@ -363,6 +402,18 @@ pub fn spawn_worker(
                     let sftp = sftp.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = reply.send(save_text_core(&sftp, &path, data, expect_mtime, expect_size, force).await);
+                    });
+                }
+                SftpJob::SearchFiles { root, query, reply } => {
+                    let sftp = sftp.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = reply.send(search_files_core(&sftp, &root, &query).await);
+                    });
+                }
+                SftpJob::SearchText { root, query, filter, include_binary, reply } => {
+                    let sftp = sftp.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = reply.send(search_text_core(&sftp, &root, &query, &filter, include_binary).await);
                     });
                 }
                 SftpJob::Cancel { transfer_id } => {
@@ -995,6 +1046,239 @@ pub async fn save_text_core(
     })
 }
 
+// ---------- 远端搜索 ----------
+
+fn parse_filter_patterns(filter: &str) -> Vec<String> {
+    filter
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 只支持 * 和 ?，足够覆盖 *.txt 这类过滤
+fn glob_match(name: &str, pat: &str) -> bool {
+    let n: Vec<char> = name.chars().collect();
+    let p: Vec<char> = pat.chars().collect();
+    let (mut ni, mut pi) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            ni += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            mark = ni;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn name_matches_filter(name: &str, pats: &[String]) -> bool {
+    if pats.is_empty() {
+        return true;
+    }
+    let lower = name.to_lowercase();
+    pats.iter().any(|p| glob_match(&lower, p))
+}
+
+/// 返回首次命中的 1 起行号与整行摘要（控制字符替换、截断到 200 字符）
+fn find_line(text: &str, needle_lower: &str) -> Option<(u32, String)> {
+    for (i, raw) in text.split('\n').enumerate() {
+        let line = raw.trim_end_matches('\r');
+        if line.to_lowercase().contains(needle_lower) {
+            let clean: String = line
+                .chars()
+                .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
+                .collect();
+            let mut s = clean.trim().to_string();
+            if s.chars().count() > 200 {
+                s = s.chars().take(200).collect::<String>() + "…";
+            }
+            return Some(((i + 1) as u32, s));
+        }
+    }
+    None
+}
+
+pub async fn search_files_core(sftp: &SftpSession, root: &str, query: &str) -> Result<SearchOutcome, String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Err("搜索内容不能为空".to_string());
+    }
+    let root = sftp
+        .canonicalize(root)
+        .await
+        .map_err(|e| format!("搜索路径不可访问: {e}"))?;
+    let mut stack = vec![(root, 0usize)];
+    let mut hits = Vec::new();
+    let mut truncated = false;
+    let mut scanned = 0u64;
+    let mut skipped = 0u64;
+    'walk: while let Some((dir, depth)) = stack.pop() {
+        if scanned >= SEARCH_MAX_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let entries = match remote_list(sftp, &dir).await {
+            Ok(v) => v,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        for en in entries {
+            scanned += 1;
+            if en.is_dir {
+                if en.is_link {
+                    continue; // 不追软链接目录，防环
+                }
+                if depth < SEARCH_MAX_DEPTH {
+                    stack.push((en.path, depth + 1));
+                } else {
+                    truncated = true;
+                }
+                continue;
+            }
+            if en.name.to_lowercase().contains(&q) {
+                hits.push(SearchHit {
+                    path: en.path,
+                    name: en.name,
+                    size: en.size,
+                    line: None,
+                    snippet: None,
+                });
+                if hits.len() >= SEARCH_MAX_HITS {
+                    truncated = true;
+                    break 'walk;
+                }
+            }
+            if scanned >= SEARCH_MAX_ENTRIES {
+                truncated = true;
+                break 'walk;
+            }
+        }
+    }
+    hits.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(SearchOutcome { hits, truncated, scanned, skipped })
+}
+
+pub async fn search_text_core(
+    sftp: &SftpSession,
+    root: &str,
+    query: &str,
+    filter: &str,
+    include_binary: bool,
+) -> Result<SearchOutcome, String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Err("搜索内容不能为空".to_string());
+    }
+    let pats = parse_filter_patterns(filter);
+    let root = sftp
+        .canonicalize(root)
+        .await
+        .map_err(|e| format!("搜索路径不可访问: {e}"))?;
+    let mut stack = vec![(root, 0usize)];
+    let mut hits = Vec::new();
+    let mut truncated = false;
+    let mut scanned = 0u64;
+    let mut skipped = 0u64;
+    let mut files_read = 0u64;
+    'walk: while let Some((dir, depth)) = stack.pop() {
+        if scanned >= SEARCH_MAX_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let entries = match remote_list(sftp, &dir).await {
+            Ok(v) => v,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        for en in entries {
+            scanned += 1;
+            if en.is_dir {
+                if en.is_link {
+                    continue;
+                }
+                if depth < SEARCH_MAX_DEPTH {
+                    stack.push((en.path, depth + 1));
+                } else {
+                    truncated = true;
+                }
+                continue;
+            }
+            if !name_matches_filter(&en.name, &pats) {
+                continue;
+            }
+            if en.size > SEARCH_MAX_FILE_BYTES {
+                truncated = true; // 只搜前 1 MiB，结果可能不完整
+            }
+            if files_read >= SEARCH_MAX_FILES {
+                truncated = true;
+                break 'walk;
+            }
+            files_read += 1;
+            let mut rf = match sftp.open(&en.path).await {
+                Ok(f) => f,
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            let mut data = Vec::new();
+            let read_res = {
+                let mut limited = (&mut rf).take(SEARCH_MAX_FILE_BYTES + 1);
+                limited.read_to_end(&mut data).await
+            };
+            let _ = rf.close().await;
+            if read_res.is_err() {
+                skipped += 1;
+                continue;
+            }
+            if data.len() as u64 > SEARCH_MAX_FILE_BYTES {
+                data.truncate(SEARCH_MAX_FILE_BYTES as usize);
+            }
+            if !include_binary && looks_binary(&data) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&data);
+            if let Some((line, snippet)) = find_line(&text, &q) {
+                hits.push(SearchHit {
+                    path: en.path,
+                    name: en.name,
+                    size: en.size,
+                    line: Some(line),
+                    snippet: Some(snippet),
+                });
+                if hits.len() >= SEARCH_MAX_HITS {
+                    truncated = true;
+                    break 'walk;
+                }
+            }
+            if scanned >= SEARCH_MAX_ENTRIES {
+                truncated = true;
+                break 'walk;
+            }
+        }
+    }
+    hits.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(SearchOutcome { hits, truncated, scanned, skipped })
+}
+
 // ---------- Tauri 命令 ----------
 
 fn job_tx(registry: &State<Mutex<SftpRegistry>>, sid: &str) -> Result<mpsc::UnboundedSender<SftpJob>, String> {
@@ -1260,6 +1544,36 @@ pub async fn sftp_preview_save(
     let tx = job_tx(&registry, &sid)?;
     let (r, rx) = oneshot::channel();
     tx.send(SftpJob::SaveText { path, data: bytes, expect_mtime, expect_size, force, reply: r })
+        .map_err(|_| "SFTP worker 已退出".to_string())?;
+    rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
+}
+
+#[tauri::command]
+pub async fn sftp_search_files(
+    registry: State<'_, Mutex<SftpRegistry>>,
+    sid: String,
+    root: String,
+    query: String,
+) -> Result<SearchOutcome, String> {
+    let tx = job_tx(&registry, &sid)?;
+    let (r, rx) = oneshot::channel();
+    tx.send(SftpJob::SearchFiles { root, query, reply: r })
+        .map_err(|_| "SFTP worker 已退出".to_string())?;
+    rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
+}
+
+#[tauri::command]
+pub async fn sftp_search_text(
+    registry: State<'_, Mutex<SftpRegistry>>,
+    sid: String,
+    root: String,
+    query: String,
+    filter: String,
+    include_binary: bool,
+) -> Result<SearchOutcome, String> {
+    let tx = job_tx(&registry, &sid)?;
+    let (r, rx) = oneshot::channel();
+    tx.send(SftpJob::SearchText { root, query, filter, include_binary, reply: r })
         .map_err(|_| "SFTP worker 已退出".to_string())?;
     rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
 }
@@ -1859,7 +2173,7 @@ pub fn open_with_editor(
 
 #[cfg(test)]
 mod tests {
-    use super::{bom_encoding, encode_text, ext_lower, image_mime, local_list, local_mkdir, looks_binary, trim_incomplete_utf8};
+    use super::{bom_encoding, encode_text, ext_lower, find_line, glob_match, image_mime, local_list, local_mkdir, looks_binary, name_matches_filter, parse_filter_patterns, trim_incomplete_utf8};
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -1931,6 +2245,30 @@ mod tests {
         // GB18030 覆盖全部 Unicode
         assert!(encode_text("😀", "gb18030", false).is_ok());
         assert!(encode_text("hi", "not-a-real-encoding", false).is_err());
+    }
+
+    #[test]
+    fn search_helpers_match_glob_and_find_line() {
+        assert!(glob_match("a.txt", "*.txt"));
+        assert!(glob_match("a.txt", "*"));
+        assert!(glob_match("a.txt", "a.*"));
+        assert!(!glob_match("a.java", "*.txt"));
+        assert!(glob_match("notes.md", "*notes*"));
+        assert!(glob_match("a1b", "a?b"));
+
+        let pats = parse_filter_patterns(" *.TXT, *.java ,,");
+        assert_eq!(pats, vec!["*.txt".to_string(), "*.java".to_string()]);
+        assert!(name_matches_filter("A.txt", &pats));
+        assert!(name_matches_filter("Main.JAVA", &pats));
+        assert!(!name_matches_filter("a.bin", &pats));
+        assert!(name_matches_filter("anything.bin", &parse_filter_patterns("")));
+
+        assert_eq!(find_line("a\nError: x\r\nb", "error").map(|x| x.0), Some(2));
+        assert_eq!(find_line("a\nb", "zzz"), None);
+        let long = "x".repeat(300) + "needle";
+        let (_, snippet) = find_line(&long, "needle").unwrap();
+        assert!(snippet.ends_with('…'));
+        assert!(snippet.chars().count() <= 201);
     }
 
     #[test]

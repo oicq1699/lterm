@@ -189,6 +189,8 @@ pub fn run() {
             sftp::sftp_canonicalize,
             sftp::sftp_preview,
             sftp::sftp_preview_save,
+            sftp::sftp_search_files,
+            sftp::sftp_search_text,
             sftp::sftp_mkdir,
             sftp::sftp_remove,
             sftp::sftp_rename,
