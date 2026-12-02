@@ -36,8 +36,7 @@
   let homePath = $state<string | null>(null);
   let ready = $state(false);
   let fatal = $state('');
-  let previewNonce = $state(0);
-  let fileEditing = $state(false);
+  const editingTabs = new SvelteSet<number>();
 
   let searchOpen = $state(false);
   let searchMode = $state<SearchMode>('name');
@@ -193,7 +192,7 @@
   }
 
   function onRow(row: Row) {
-    if (fileEditing || row.note) return;
+    if (row.note) return;
     if (row.path === '/') return;
     activePath = row.path;
     if (row.isDir) {
@@ -221,14 +220,13 @@
   }
 
   function activateTab(id: number) {
-    if (fileEditing && id !== activeTabId) return;
     activeTabId = id;
     const t = fileTabs.find((x) => x.id === id);
     if (t) activePath = t.path;
   }
 
   function closeFileTab(id: number) {
-    if (fileEditing) return;
+    if (editingTabs.has(id)) return; // 有编辑会话的标签先保存/取消
     const idx = fileTabs.findIndex((t) => t.id === id);
     if (idx < 0) return;
     const next = [...fileTabs];
@@ -249,7 +247,6 @@
     expanded.clear();
     expanded.add('/');
     activePath = null;
-    previewNonce++;
     await init();
   }
 
@@ -287,7 +284,6 @@
     : n >= 1024 ? (n / 1024).toFixed(0) + ' K' : `${n} B`;
 
   async function openSearch() {
-    if (fileEditing) return;
     searchPath = currentSearchDir();
     searchOpen = true;
     searchError = '';
@@ -383,7 +379,6 @@
 
   function onSearchKeydown(e: KeyboardEvent) {
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
-      if (fileEditing) return; // 编辑中不抢按键
       e.preventDefault();
       if (searchOpen) {
         searchInputEl?.focus();
@@ -404,16 +399,15 @@
 </script>
 
 <div class="wrap">
-  <aside class="side" class:locked={fileEditing} inert={fileEditing}>
+  <aside class="side">
     <div class="side-head">
       <span class="ttl">远程文件</span>
-      <button title="搜索文件/文本 (Ctrl+Shift+F)" disabled={fileEditing} onclick={() => void openSearch()}>🔍</button>
+      <button title="搜索文件/文本 (Ctrl+Shift+F)" onclick={() => void openSearch()}>🔍</button>
       {#if homePath}
-        <button title="定位到主目录" disabled={fileEditing} onclick={() => void scrollToPath(homePath ?? '/')}>~</button>
+        <button title="定位到主目录" onclick={() => void scrollToPath(homePath ?? '/')}>~</button>
       {/if}
-      <button title="刷新" disabled={fileEditing} onclick={() => void refresh()}>⟳</button>
+      <button title="刷新目录" onclick={() => void refresh()}>⟳</button>
     </div>
-    {#if fileEditing}<div class="lockhint">编辑中：保存或取消后可切换文件</div>{/if}
     {#if fatal}
       <div class="side-err">
         <div>{fatal}</div>
@@ -451,24 +445,30 @@
       <div class="ftabs" bind:this={ftabsEl}>
         {#each fileTabs as t (t.id)}
           <div class="ftab" class:active={t.id === activeTabId} data-ftab={t.id}>
-            <button class="ftab-main" disabled={fileEditing && t.id !== activeTabId}
-                    onclick={() => activateTab(t.id)} title={t.path}>
+            <button class="ftab-main" onclick={() => activateTab(t.id)} title={t.path}>
+              {#if editingTabs.has(t.id)}<span class="fdot" title="编辑中"></span>{/if}
               <span class="ftab-name">{t.name}</span>
             </button>
-            <button class="ftab-x" disabled={fileEditing} onclick={() => closeFileTab(t.id)}
-                    aria-label={`关闭 ${t.name}`}>×</button>
+            <button class="ftab-x" disabled={editingTabs.has(t.id)}
+                    title={editingTabs.has(t.id) ? '先保存或取消，再关闭' : '关闭'}
+                    onclick={() => closeFileTab(t.id)} aria-label={`关闭 ${t.name}`}>×</button>
           </div>
         {/each}
       </div>
     {/if}
-    {#if activeFileTab}
-      <FilePreview {sid} path={activeFileTab.path} name={activeFileTab.name} line={activeFileTab.line}
-                   nonce={previewNonce}
-                   onSaved={(p) => void refreshParentDir(p)}
-                   onEditingChange={(v) => (fileEditing = v)} />
-    {:else}
-      <FilePreview {sid} path="" name="" />
-    {/if}
+    <div class="fpanes">
+      {#if fileTabs.length}
+        {#each fileTabs as t (t.id)}
+          <div class="fpane" class:active={t.id === activeTabId}>
+            <FilePreview {sid} path={t.path} name={t.name} line={t.line}
+                         onSaved={(p) => void refreshParentDir(p)}
+                         onEditingChange={(v) => { if (v) editingTabs.add(t.id); else editingTabs.delete(t.id); }} />
+          </div>
+        {/each}
+      {:else}
+        <div class="fpane active"><FilePreview {sid} path="" name="" /></div>
+      {/if}
+    </div>
   </main>
 
   {#if searchOpen}
@@ -589,13 +589,11 @@
 <style>
   .wrap { display: flex; height: 100vh; background: #1e1e1e; color: #ddd; font-family: system-ui, sans-serif; font-size: 13px; }
   .side { width: 300px; min-width: 220px; flex-shrink: 0; display: flex; flex-direction: column; background: #161616; border-right: 1px solid #333; }
-  .side.locked { opacity: .6; }
   .side-head { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid #2a2a2a; }
   .side-head .ttl { flex: 1; color: #999; font-size: 12px; }
   .side-head button { background: none; border: none; color: #8ab4f8; cursor: pointer; font-size: 13px; padding: 2px 6px; border-radius: 4px; }
   .side-head button:hover:not(:disabled) { background: #232323; }
   .side-head button:disabled { color: #555; cursor: default; }
-  .lockhint { padding: 4px 10px; background: #3a2f18; color: #e6c07b; font-size: 11.5px; border-bottom: 1px solid #4a3c20; }
   .side-msg { padding: 14px; color: #777; }
   .side-err { padding: 14px; color: #e57373; display: flex; flex-direction: column; gap: 10px; }
   .side-err button { align-self: flex-start; background: #232323; border: 1px solid #3a3a3a; color: #ccc; border-radius: 5px; padding: 3px 10px; cursor: pointer; }
@@ -612,6 +610,9 @@
   .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .lk { color: #8ab4f8; font-size: 11px; flex-shrink: 0; }
   .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .fpanes { flex: 1; min-height: 0; position: relative; }
+  .fpane { position: absolute; inset: 0; display: flex; flex-direction: column; visibility: hidden; pointer-events: none; z-index: 0; }
+  .fpane.active { visibility: visible; pointer-events: auto; z-index: 1; }
   .ftabs { display: flex; align-items: stretch; flex-shrink: 0; background: #181818; border-bottom: 1px solid #2a2a2a; overflow-x: auto; }
   .ftabs::-webkit-scrollbar { display: none; }
   .ftab { display: flex; align-items: center; border-right: 1px solid #262626; max-width: 210px; }
@@ -620,6 +621,7 @@
   .ftab.active .ftab-main { color: #eee; }
   .ftab-main:disabled { opacity: .5; cursor: default; }
   .ftab-name { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fdot { width: 6px; height: 6px; border-radius: 50%; background: #8ab4f8; flex-shrink: 0; }
   .ftab-x { background: none; border: none; color: #888; cursor: pointer; padding: 0 8px 0 2px; font-size: 12px; }
   .ftab-x:hover:not(:disabled) { color: #fff; }
   .ftab-x:disabled { color: #555; cursor: default; }
