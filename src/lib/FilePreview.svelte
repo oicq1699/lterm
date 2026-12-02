@@ -1,10 +1,14 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
-  import { escapeHtml, highlight, languageFor } from './highlight';
   import CodeEditor from './CodeEditor.svelte';
+  import { languageDescFor } from './cmLanguage';
 
-  type Props = { sid: string; path: string; name: string; nonce?: number; onSaved?: (path: string) => void };
-  let { sid, path, name, nonce = 0, onSaved }: Props = $props();
+  type Props = {
+    sid: string; path: string; name: string; nonce?: number;
+    onSaved?: (path: string) => void;
+    onEditingChange?: (editing: boolean) => void;
+  };
+  let { sid, path, name, nonce = 0, onSaved, onEditingChange }: Props = $props();
 
   type Payload = {
     kind: 'text' | 'image' | 'binary' | 'too_large';
@@ -165,27 +169,7 @@
   const editEncLabel = $derived(
     editEncoding === 'utf-8-bom' ? 'UTF-8 BOM' : `${encLabel(editEncoding)}${editBom ? ' BOM' : ''}`,
   );
-
-  function countLines(s: string): number {
-    if (!s) return 0;
-    let n = 1;
-    for (let i = s.indexOf('\n'); i !== -1; i = s.indexOf('\n', i + 1)) n++;
-    return n;
-  }
-
-  const lineCount = $derived(countLines(text));
-  const tooBigToHighlight = $derived(text.length > 256 * 1024 || lineCount > 20000);
-  const codeHtml = $derived(
-    !text ? '' : tooBigToHighlight ? escapeHtml(text) : (highlight(text, path) ?? escapeHtml(text)),
-  );
-  const gutter = $derived.by(() => {
-    if (lineCount <= 0) return '';
-    const parts = new Array<string>(lineCount);
-    for (let i = 1; i <= lineCount; i++) parts[i - 1] = String(i);
-    return parts.join('\n');
-  });
-  // 十多万行时行号列表本身就会拖垮渲染，直接关掉行号
-  const showGutter = $derived(lineCount > 0 && lineCount <= 50000);
+  const languageName = $derived(payload?.kind === 'text' ? languageDescFor(path)?.name ?? '' : '');
 
   const fmtSize = (n: number | null) => n == null ? '—'
     : n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' G'
@@ -264,6 +248,15 @@
     saveError = '';
     await load(path);
   }
+
+  let lastEditing = false;
+  $effect(() => {
+    const e = editing;
+    if (e !== lastEditing) {
+      lastEditing = e;
+      onEditingChange?.(e);
+    }
+  });
 </script>
 
 {#if path}
@@ -277,8 +270,12 @@
         <span>{fmtSize(payload.size)}</span>
         <span>{fmtDate(payload.mtime)}</span>
         <span>{fmtMode(payload.mode)}</span>
-        {#if payload.kind === 'text' && languageFor(path)}<span>{languageFor(path)}</span>{/if}
-        {#if payload.kind === 'text' && !editable}
+        {#if languageName}<span>{languageName}</span>{/if}
+        {#if editing}
+          <span class="editchip">{dirty ? '有未保存修改' : '未修改'}</span>
+          <span class="editchip">{editEncLabel}</span>
+          <span class="editchip">{editEol === '\r\n' ? 'CRLF' : 'LF'}</span>
+        {:else if payload.kind === 'text' && !editable}
           <span class="ro" title="只有未截断且能按所选编码解码的文本可以编辑">
             {payload.truncated ? '过大 · 只读' : '编码不可用 · 只读'}
           </span>
@@ -287,31 +284,38 @@
       </div>
     {/if}
     <div class="ops">
-      {#if payload?.kind === 'text'}
-        <select class="encsel" bind:value={selectedEncoding}
-                title="文本编码：自动判断错误时可手动切换，切换后按该编码重新显示" aria-label="文本编码">
-          <option value="auto">自动（{encodingLabel}）</option>
-          <option value="utf-8">UTF-8</option>
-          <option value="utf-8-bom">UTF-8 BOM</option>
-          <option value="gbk">GBK</option>
-          <option value="gb18030">GB18030</option>
-          <option value="shift_jis">Shift-JIS</option>
-          <option value="big5">Big5</option>
-          <option value="windows-1252">Latin-1</option>
-          <option value="utf-16le">UTF-16LE</option>
-          <option value="utf-16be">UTF-16BE</option>
-        </select>
-      {/if}
-      {#if editable}
-        <button class="primary" onclick={startEdit} title="在应用内编辑（仅 UTF-8）">编辑</button>
-      {/if}
-      {#if payload?.kind === 'image'}
-        <button onclick={() => (zoom = zoom === 'fit' ? 'actual' : 'fit')}>
-          {zoom === 'fit' ? '原始尺寸' : '适应窗口'}
+      {#if editing}
+        <button class="primary" disabled={saving || !dirty || !!conflict} onclick={() => void doSave(false)}>
+          {saving ? '保存中…' : '保存'}
         </button>
+        <button disabled={saving} onclick={cancelEdit}>取消</button>
+      {:else}
+        {#if payload?.kind === 'text'}
+          <select class="encsel" bind:value={selectedEncoding}
+                  title="文本编码：自动判断错误时可手动切换，切换后按该编码重新显示" aria-label="文本编码">
+            <option value="auto">自动（{encodingLabel}）</option>
+            <option value="utf-8">UTF-8</option>
+            <option value="utf-8-bom">UTF-8 BOM</option>
+            <option value="gbk">GBK</option>
+            <option value="gb18030">GB18030</option>
+            <option value="shift_jis">Shift-JIS</option>
+            <option value="big5">Big5</option>
+            <option value="windows-1252">Latin-1</option>
+            <option value="utf-16le">UTF-16LE</option>
+            <option value="utf-16be">UTF-16BE</option>
+          </select>
+        {/if}
+        {#if editable}
+          <button class="primary" onclick={startEdit} title="编辑（按当前编码保存）">编辑</button>
+        {/if}
+        {#if payload?.kind === 'image'}
+          <button onclick={() => (zoom = zoom === 'fit' ? 'actual' : 'fit')}>
+            {zoom === 'fit' ? '原始尺寸' : '适应窗口'}
+          </button>
+        {/if}
+        <button onclick={() => void copyPath()}>{copied ? '已复制' : '复制路径'}</button>
+        <button onclick={() => void load(path)} title="按当前编码重新读取">⟳</button>
       {/if}
-      <button onclick={() => void copyPath()}>{copied ? '已复制' : '复制路径'}</button>
-      <button onclick={() => void load(path)} title="按当前编码重新读取">⟳</button>
     </div>
   </div>
 
@@ -333,58 +337,30 @@
         {/if}
       </div>
     {:else if payload?.kind === 'text'}
-      <div class="codewrap">
-        {#if payload.truncated}
-          <div class="banner">文件较大，仅显示前 1 MiB（共 {fmtSize(payload.size)}）</div>
-        {:else if tooBigToHighlight}
-          <div class="banner">文件较大，已关闭语法高亮</div>
-        {/if}
-        {#if text.length === 0}
-          <div class="msg">空文件</div>
-        {:else}
-          <div class="codescroll">
-            {#if showGutter}<pre class="gutter" aria-hidden="true">{gutter}</pre>{/if}
-            <pre class="code"><code class="hljs">{@html codeHtml}</code></pre>
+      {#if editing}
+        {#if conflict}
+          <div class="conflict">
+            <span>远端文件已被修改（{fmtSize(conflict.size)} · {fmtDate(conflict.mtime)}），保存会覆盖对方的改动。</span>
+            <button class="danger" onclick={() => void doSave(true)}>覆盖保存</button>
+            <button onclick={() => void reloadRemote()}>重新加载</button>
+          </div>
+        {:else if saveError}
+          <div class="banner err">
+            <span>{saveError}</span>
+            <button onclick={() => (saveError = '')} aria-label="关闭提示">✕</button>
           </div>
         {/if}
-      </div>
+        <div class="cmwrap"><CodeEditor value={draft} {path} onChange={(v) => (draft = v)} /></div>
+      {:else if payload.truncated}
+        <div class="banner">文件较大，仅显示前 1 MiB（共 {fmtSize(payload.size)}）</div>
+        <pre class="plaincode">{text}</pre>
+      {:else if text.length === 0}
+        <div class="msg">空文件</div>
+      {:else}
+        <div class="cmwrap"><CodeEditor value={text} {path} readOnly /></div>
+      {/if}
     {/if}
   </div>
-
-  {#if editing}
-    <div class="editmask" role="dialog" aria-modal="true" aria-label={`编辑 ${name}`}>
-      <div class="edithead">
-        <div class="titles">
-          <div class="hname" title={name}>{name}</div>
-          <div class="hpath" title={path}>{path}</div>
-        </div>
-        <div class="editstate">
-          {dirty ? '有未保存修改' : '未修改'} · {editEncLabel} · {editEol === '\r\n' ? 'CRLF' : 'LF'}
-        </div>
-        <div class="ops">
-          <button class="primary" disabled={saving || !dirty || !!conflict} onclick={() => void doSave(false)}>
-            {saving ? '保存中…' : '保存'}
-          </button>
-          <button disabled={saving} onclick={cancelEdit}>取消</button>
-        </div>
-      </div>
-      {#if conflict}
-        <div class="conflict">
-          <span>远端文件已被修改（{fmtSize(conflict.size)} · {fmtDate(conflict.mtime)}），保存会覆盖对方的改动。</span>
-          <button class="danger" onclick={() => void doSave(true)}>覆盖保存</button>
-          <button onclick={() => void reloadRemote()}>重新加载</button>
-        </div>
-      {:else if saveError}
-        <div class="banner err">
-          <span>{saveError}</span>
-          <button onclick={() => (saveError = '')} aria-label="关闭提示">✕</button>
-        </div>
-      {/if}
-      <div class="editbody">
-        <CodeEditor value={draft} {path} onChange={(v) => (draft = v)} />
-      </div>
-    </div>
-  {/if}
 {:else}
   <div class="msg empty">选择左侧文件预览</div>
 {/if}
@@ -397,6 +373,7 @@
   .chips { display: flex; gap: 10px; color: #888; font-size: 12px; flex-shrink: 1; min-width: 0; overflow: hidden; }
   .chips .ro { color: #e6a23c; }
   .chips .saved { color: #7cc47f; }
+  .chips .editchip { color: #8ab4f8; }
   .ops { display: flex; gap: 6px; flex-shrink: 0; }
   .ops button { background: #232323; border: 1px solid #3a3a3a; color: #bbb; border-radius: 5px; padding: 3px 9px; font-size: 12px; cursor: pointer; }
   .ops button:hover { border-color: #8ab4f8; color: #8ab4f8; }
@@ -413,24 +390,14 @@
   .imgwrap.actual { align-items: flex-start; justify-content: flex-start; }
   .imgwrap img { max-width: 100%; max-height: 100%; object-fit: contain; }
   .imgwrap.actual img { max-width: none; max-height: none; }
-  .codewrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-  .banner { padding: 4px 12px; background: #3a2f18; color: #e6c07b; font-size: 12px; border-bottom: 1px solid #4a3c20; }
-  .codescroll { flex: 1; min-height: 0; overflow: auto; display: flex; align-items: flex-start;
+  .cmwrap { flex: 1; min-height: 0; }
+  .plaincode { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 12px 16px; white-space: pre; color: #ccc;
     font-family: ui-monospace, "JetBrains Mono", "Sarasa Mono SC", "Microsoft YaHei Mono", monospace; font-size: 12.5px; line-height: 18px; }
-  .gutter { position: sticky; left: 0; margin: 0; padding: 8px 8px 8px 12px; text-align: right; color: #666;
-    background: #1a1a1a; border-right: 1px solid #2a2a2a; user-select: none; white-space: pre; }
-  .code { margin: 0; padding: 8px 16px; white-space: pre; }
-  .code code { font: inherit; }
-  :global(.hljs) { background: transparent !important; padding: 0 !important; overflow: visible !important; }
-
-  .editmask { position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column; background: #161616; color: #ddd; }
-  .edithead { display: flex; align-items: center; gap: 12px; padding: 8px 12px; background: #1a1a1a; border-bottom: 1px solid #2a2a2a; flex-shrink: 0; }
-  .editstate { color: #999; font-size: 12px; flex-shrink: 0; }
-  .editbody { flex: 1; min-height: 0; }
+  .banner { padding: 4px 12px; background: #3a2f18; color: #e6c07b; font-size: 12px; border-bottom: 1px solid #4a3c20; flex-shrink: 0; }
   .conflict { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 12px; font-size: 12px;
     background: #3a2f18; color: #e6c07b; border-bottom: 1px solid #4a3c20; flex-shrink: 0; }
   .conflict button { background: #2a2a2a; border: 1px solid #5c4a26; color: #e6c07b; border-radius: 5px; padding: 2px 9px; font-size: 12px; cursor: pointer; }
   .conflict button.danger { background: #4a1d1d; border-color: #6b2b2b; color: #f0a0a0; }
-  .banner.err { display: flex; justify-content: space-between; align-items: center; background: #4a1d1d; color: #f0a0a0; border-bottom-color: #6b2b2b; flex-shrink: 0; }
+  .banner.err { display: flex; justify-content: space-between; align-items: center; background: #4a1d1d; color: #f0a0a0; border-bottom-color: #6b2b2b; }
   .banner.err button { background: none; border: none; color: inherit; cursor: pointer; }
 </style>

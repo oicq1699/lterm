@@ -2,16 +2,16 @@
   import { onMount, onDestroy } from 'svelte';
   import { basicSetup } from 'codemirror';
   import { EditorView, keymap } from '@codemirror/view';
-  import { Compartment } from '@codemirror/state';
-  import { LanguageDescription } from '@codemirror/language';
-  import { languages } from '@codemirror/language-data';
+  import { Compartment, EditorState } from '@codemirror/state';
   import { indentWithTab } from '@codemirror/commands';
   import { oneDark } from '@codemirror/theme-one-dark';
+  import { languageDescFor } from './cmLanguage';
 
-  type Props = { value: string; path: string; onChange: (v: string) => void };
-  let { value, path, onChange }: Props = $props();
+  type Props = { value: string; path: string; readOnly?: boolean; onChange?: (v: string) => void };
+  let { value, path, readOnly = false, onChange }: Props = $props();
 
   let host: HTMLDivElement | undefined = $state();
+  let ready = $state(false);
   let view: EditorView | undefined;
   let destroyed = false;
   const langComp = new Compartment();
@@ -24,10 +24,12 @@
         basicSetup,
         oneDark,
         keymap.of([indentWithTab]),
+        EditorState.readOnly.of(readOnly),
+        EditorView.editable.of(!readOnly),
         langComp.of([]),
         EditorView.contentAttributes.of({ spellcheck: 'false', autocapitalize: 'off' }),
         EditorView.updateListener.of((u) => {
-          if (u.docChanged) onChange(u.state.doc.toString());
+          if (u.docChanged) onChange?.(u.state.doc.toString());
         }),
         EditorView.theme({
           '&': { height: '100%', backgroundColor: '#161616', fontSize: '12.5px' },
@@ -41,15 +43,26 @@
         }, { dark: true }),
       ],
     });
-    view.focus();
+    if (!readOnly) view.focus();
 
-    // 语言包按需异步加载，避免把全部语法一次性塞进主 chunk
-    const file = path.split('/').pop() || path;
-    const desc = LanguageDescription.matchFilename(languages, file);
+    // 语言包按需异步加载；预览与编辑共用同一识别逻辑，保证高亮一致
+    const desc = languageDescFor(path);
     if (desc) {
       desc.load().then((support) => {
         if (!destroyed) view?.dispatch({ effects: langComp.reconfigure(support ?? []) });
       }).catch(() => {});
+    }
+    ready = true;
+  });
+
+  // 切换编码/刷新后外部文本会变；只读预览跟着替换。编辑时 onChange 已回写，doc 通常一致。
+  $effect(() => {
+    void ready;
+    const v = value;
+    const ed = view;
+    if (!ed) return;
+    if (ed.state.doc.toString() !== v) {
+      ed.dispatch({ changes: { from: 0, to: ed.state.doc.length, insert: v } });
     }
   });
 

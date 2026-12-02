@@ -30,6 +30,7 @@
   let ready = $state(false);
   let fatal = $state('');
   let previewNonce = $state(0);
+  let fileEditing = $state(false);
 
   function noteRow(parent: string, depth: number, text: string): Row {
     return { path: `${parent}#note`, name: text, depth, isDir: false, isLink: false, note: text };
@@ -154,7 +155,7 @@
   }
 
   function onRow(row: Row) {
-    if (row.note) return;
+    if (fileEditing || row.note) return;
     if (row.path === '/') return;
     activePath = row.path;
     if (row.isDir) {
@@ -191,14 +192,15 @@
 </script>
 
 <div class="wrap">
-  <aside class="side">
+  <aside class="side" class:locked={fileEditing} inert={fileEditing}>
     <div class="side-head">
       <span class="ttl">远程文件</span>
       {#if homePath}
-        <button title="定位到主目录" onclick={() => void scrollToPath(homePath ?? '/')}>~</button>
+        <button title="定位到主目录" disabled={fileEditing} onclick={() => void scrollToPath(homePath ?? '/')}>~</button>
       {/if}
-      <button title="刷新" onclick={() => void refresh()}>⟳</button>
+      <button title="刷新" disabled={fileEditing} onclick={() => void refresh()}>⟳</button>
     </div>
+    {#if fileEditing}<div class="lockhint">编辑中：保存或取消后可切换文件</div>{/if}
     {#if fatal}
       <div class="side-err">
         <div>{fatal}</div>
@@ -219,6 +221,7 @@
                     class:root={row.path === '/'}
                     data-path={row.path}
                     title={row.path}
+                    style:padding-left={`${8 + row.depth * 14}px`}
                     onclick={() => onRow(row)}>
               <span class="tw">{row.isDir && row.path !== '/' ? (expanded.has(row.path) ? '▾' : '▸') : ''}</span>
               <span class="ic">{row.isDir ? '📁' : '📄'}</span>
@@ -232,22 +235,26 @@
   </aside>
   <main class="main">
     <FilePreview {sid} path={selectedPath ?? ''} name={selectedName} nonce={previewNonce}
-                 onSaved={(p) => void refreshParentDir(p)} />
+                 onSaved={(p) => void refreshParentDir(p)}
+                 onEditingChange={(v) => (fileEditing = v)} />
   </main>
 </div>
 
 <style>
   .wrap { display: flex; height: 100vh; background: #1e1e1e; color: #ddd; font-family: system-ui, sans-serif; font-size: 13px; }
   .side { width: 300px; min-width: 220px; flex-shrink: 0; display: flex; flex-direction: column; background: #161616; border-right: 1px solid #333; }
+  .side.locked { opacity: .6; }
   .side-head { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid #2a2a2a; }
   .side-head .ttl { flex: 1; color: #999; font-size: 12px; }
   .side-head button { background: none; border: none; color: #8ab4f8; cursor: pointer; font-size: 13px; padding: 2px 6px; border-radius: 4px; }
-  .side-head button:hover { background: #232323; }
+  .side-head button:hover:not(:disabled) { background: #232323; }
+  .side-head button:disabled { color: #555; cursor: default; }
+  .lockhint { padding: 4px 10px; background: #3a2f18; color: #e6c07b; font-size: 11.5px; border-bottom: 1px solid #4a3c20; }
   .side-msg { padding: 14px; color: #777; }
   .side-err { padding: 14px; color: #e57373; display: flex; flex-direction: column; gap: 10px; }
   .side-err button { align-self: flex-start; background: #232323; border: 1px solid #3a3a3a; color: #ccc; border-radius: 5px; padding: 3px 10px; cursor: pointer; }
   .tree { flex: 1; overflow: auto; padding: 4px 0 12px; }
-  .row { display: flex; align-items: center; gap: 4px; width: calc(100% - 8px); margin: 0 4px; padding: 2px 6px;
+  .row { display: flex; align-items: center; gap: 4px; width: calc(100% - 8px); margin: 0 4px; padding: 2px 6px; box-sizing: border-box;
     background: none; border: none; color: #ccc; font: inherit; text-align: left; cursor: pointer; border-radius: 4px; white-space: nowrap; }
   .row:hover { background: #232323; }
   .row.active { background: #22304a; color: #cfe1ff; }
