@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { SvelteSet } from 'svelte/reactivity';
   import FilePreview from './FilePreview.svelte';
 
@@ -15,7 +16,7 @@
     path: string; name: string; depth: number; isDir: boolean; isLink: boolean; note?: string;
   };
   type SearchHit = { path: string; name: string; size: number; line: number | null; snippet: string | null };
-  type SearchOutcome = { hits: SearchHit[]; truncated: boolean; scanned: number; skipped: number };
+  type SearchOutcome = { hits: SearchHit[]; truncated: boolean; cancelled: boolean; scanned: number; skipped: number };
   type SearchMode = 'name' | 'text';
   type FileTab = { id: number; path: string; name: string; line?: number };
 
@@ -46,17 +47,24 @@
   let searchBinary = $state(false);
   let searchCase = $state(false);
   let searchWhole = $state(false);
+  let searchRecursive = $state(false);
   let searchEncoding = $state('utf-8');
   let searchSel = $state('');
   let searching = $state(false);
   let searchDone = $state(false);
+  let searchCancelled = $state(false);
+  let stopping = $state(false);
   let searchError = $state('');
   let searchHits = $state.raw<SearchHit[]>([]);
   let searchTruncated = $state(false);
   let searchScanned = $state(0);
   let searchSkipped = $state(0);
+  let searchId = '';
+  let searchProgress = $state({ scanned: 0, files: 0, hits: 0 });
   let searchInputEl: HTMLInputElement | undefined = $state();
   let searchSeq = 0;
+  let unlistenProgress: UnlistenFn | undefined;
+  let unmounted = false;
   const expandedGroups = new SvelteSet<string>();
 
   const hitGroups = $derived.by(() => {
@@ -292,6 +300,9 @@
     searchScanned = 0;
     searchSkipped = 0;
     searchTruncated = false;
+    searchCancelled = false;
+    stopping = false;
+    searchProgress = { scanned: 0, files: 0, hits: 0 };
     searchSel = '';
     expandedGroups.clear();
     await tick();
@@ -300,22 +311,34 @@
   }
 
   function closeSearch() {
+    if (searching && searchId) void invoke('sftp_search_cancel', { searchId }).catch(() => {});
     searchOpen = false;
     searching = false;
+    stopping = false;
     searchSeq++;
+  }
+
+  function stopSearch() {
+    if (!searching || !searchId || stopping) return;
+    stopping = true;
+    void invoke('sftp_search_cancel', { searchId }).catch(() => {});
   }
 
   function setSearchMode(m: SearchMode) {
     if (searchMode === m) return;
     searchMode = m;
+    if (searching && searchId) void invoke('sftp_search_cancel', { searchId }).catch(() => {});
     searchSeq++;
     searching = false;
+    stopping = false;
     searchHits = [];
     searchDone = false;
+    searchCancelled = false;
     searchError = '';
     searchScanned = 0;
     searchSkipped = 0;
     searchTruncated = false;
+    searchProgress = { scanned: 0, files: 0, hits: 0 };
     searchSel = '';
     expandedGroups.clear();
   }
@@ -324,30 +347,38 @@
     const q = searchQuery.trim();
     if (!q || searching) return;
     const my = ++searchSeq;
+    const id = crypto.randomUUID();
+    searchId = id;
     searching = true;
+    stopping = false;
     searchDone = false;
+    searchCancelled = false;
     searchError = '';
     searchHits = [];
     searchTruncated = false;
     searchScanned = 0;
     searchSkipped = 0;
+    searchProgress = { scanned: 0, files: 0, hits: 0 };
     searchSel = '';
     expandedGroups.clear();
     try {
       const root = searchPath.trim() || '/';
+      const common = {
+        sid, searchId: id, root, query: q,
+        caseSensitive: searchCase, wholeMatch: searchWhole, recursive: searchRecursive,
+      };
       const r = searchMode === 'name'
-        ? await invoke<SearchOutcome>('sftp_search_files', {
-            sid, root, query: q, caseSensitive: searchCase, wholeMatch: searchWhole,
-          })
+        ? await invoke<SearchOutcome>('sftp_search_files', common)
         : await invoke<SearchOutcome>('sftp_search_text', {
-            sid, root, query: q, filter: searchFilter, includeBinary: searchBinary,
-            caseSensitive: searchCase, wholeMatch: searchWhole, encoding: searchEncoding,
+            ...common, filter: searchFilter, includeBinary: searchBinary, encoding: searchEncoding,
           });
       if (my !== searchSeq) return;
       searchHits = r.hits;
       searchTruncated = r.truncated;
+      searchCancelled = r.cancelled;
       searchScanned = r.scanned;
       searchSkipped = r.skipped;
+      searchProgress = { scanned: r.scanned, files: searchProgress.files, hits: r.hits.length };
       searchDone = true;
       if (searchMode === 'text') {
         for (const h of r.hits) expandedGroups.add(h.path);
@@ -358,7 +389,10 @@
         searchDone = true;
       }
     } finally {
-      if (my === searchSeq) searching = false;
+      if (my === searchSeq) {
+        searching = false;
+        stopping = false;
+      }
     }
   }
 
@@ -394,8 +428,21 @@
     }
   }
 
-  onMount(() => window.addEventListener('keydown', onSearchKeydown, true));
-  onDestroy(() => window.removeEventListener('keydown', onSearchKeydown, true));
+  onMount(() => {
+    window.addEventListener('keydown', onSearchKeydown, true);
+    void listen<{ searchId: string; scanned: number; files: number; hits: number }>('sftp-search-progress', (ev) => {
+      if (!searching || ev.payload.searchId !== searchId) return;
+      searchProgress = { scanned: ev.payload.scanned, files: ev.payload.files, hits: ev.payload.hits };
+    }).then((u) => {
+      if (unmounted) u();
+      else unlistenProgress = u;
+    });
+  });
+  onDestroy(() => {
+    unmounted = true;
+    window.removeEventListener('keydown', onSearchKeydown, true);
+    unlistenProgress?.();
+  });
 </script>
 
 <div class="wrap">
@@ -496,6 +543,7 @@
           <input class="spath" bind:value={searchPath} aria-label="搜索路径"
                  onkeydown={(e) => { if (e.key === 'Enter') void runSearch(); }} />
         </label>
+        <label class="ck2"><input type="checkbox" bind:checked={searchRecursive} /> 包含子目录</label>
         {#if searchMode === 'text'}
           <label>过滤
             <input class="sfilter" bind:value={searchFilter} placeholder="*.txt,*.java（留空=全部）"
@@ -523,22 +571,22 @@
       </div>
       <div class="searchstatus">
         {#if searching}
-          <span class="spin2"></span> 搜索中…
+          <span class="spin2"></span>
+          <span>搜索中… 扫描 {searchProgress.scanned} 项 · 读 {searchProgress.files} 个文件 · 命中 {searchProgress.hits}</span>
+          <span class="spacer2"></span>
+          <button class="stopbtn" disabled={stopping} onclick={stopSearch}>{stopping ? '停止中…' : '停止'}</button>
         {:else if searchError}
           <span class="serr">{searchError}</span>
         {:else if searchDone}
           <span>
+            {#if searchCancelled}<span class="serr">已停止</span> · {/if}
             {#if searchHits.length}
               {searchMode === 'text' ? `${searchHits.length} 处匹配 · ${hitGroups.length} 个文件` : `${searchHits.length} 个文件`}
             {:else}没有匹配结果{/if}
             · 扫描 {searchScanned} 项{searchSkipped ? ` · 跳过 ${searchSkipped}` : ''}{searchTruncated ? ' · 达到上限，结果可能不完整' : ''}
           </span>
         {:else}
-          <span>
-            {searchMode === 'name'
-              ? 'Ctrl+Shift+F 打开；双击文件打开；可切换区分大小写/完整匹配'
-              : 'Ctrl+Shift+F 打开；点击行号打开并跳转；默认 UTF-8、跳过二进制文件'}
-          </span>
+          <span>Ctrl+Shift+F 打开；默认只搜当前目录，可勾选包含子目录；文件名结果双击打开，文本点击行号打开</span>
         {/if}
       </div>
       <div class="searchlist">
@@ -651,8 +699,11 @@
   .senc { padding: 4px 6px; background: #262626; border: 1px solid #444; border-radius: 5px; color: #eee; font-size: 12px; outline: none; }
   .senc:focus { border-color: #8ab4f8; }
   .ck2 { cursor: pointer; }
-  .searchstatus { padding: 4px 12px 8px; color: #888; font-size: 12px; display: flex; align-items: center; gap: 6px; }
+  .searchstatus { padding: 4px 12px 8px; color: #888; font-size: 12px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .serr { color: #e57373; }
+  .spacer2 { flex: 1; }
+  .stopbtn { padding: 2px 10px; border-radius: 5px; border: 1px solid #6b2b2b; background: #4a1d1d; color: #f0a0a0; font-size: 12px; cursor: pointer; }
+  .stopbtn:disabled { opacity: .5; cursor: default; }
   .spin2 { width: 10px; height: 10px; border: 2px solid #445; border-top-color: #8ab4f8; border-radius: 50%; display: inline-block; animation: sspin .8s linear infinite; }
   @keyframes sspin { to { transform: rotate(360deg); } }
   .searchlist { flex: 1; min-height: 0; overflow-y: auto; padding: 0 6px 8px; }

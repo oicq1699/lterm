@@ -80,6 +80,8 @@
   let termHost: HTMLDivElement | undefined = $state();
   let showSearch = $state(false);
   let showSftp = $state(false);
+  let sftpMounted = $state(false);
+  let sftpActiveTransfers = $state(0);
   let sftpOpening = $state(false);
   let filesOpening = $state(false);
 
@@ -530,9 +532,15 @@
 
   // 图标按钮/面板关闭按钮：按下不抢焦点，收起面板后把焦点交还终端输入框
   const noFocus = (e: MouseEvent) => e.preventDefault();
-  // 点击终端或焦点回到终端时收起内嵌 SFTP 面板，效果等同再点一次工具条上的 📁
+  // 点击终端或焦点回到终端时收起内嵌 SFTP 面板；有传输进行中时不收，避免看不到任务
   function hideSftpPanel() {
-    if (showSftp && prefSftpWindow !== 'window') showSftp = false;
+    if (showSftp && sftpActiveTransfers === 0 && prefSftpWindow !== 'window') showSftp = false;
+  }
+
+  function toggleSftpPanel() {
+    if (prefSftpWindow === 'window') { void openSftpWindow(); return; }
+    if (!showSftp) sftpMounted = true;
+    showSftp = !showSftp;
   }
   // 只在面板从“开”变“关”时回收焦点；active 等只懒读，避免切标签时误触发
   let prevSftp = false, prevFwd = false;
@@ -577,8 +585,8 @@
     {/if}
     <div class="term" bind:this={termHost}></div>
   </div>
-  {#if showSftp && prefSftpWindow !== 'window'}
-    <div class="sftp-side" style:width={`${sftpW}px`}>
+  {#if (showSftp || sftpMounted) && prefSftpWindow !== 'window'}
+    <div class="sftp-side" class:hidden={!showSftp} style:width={`${sftpW}px`}>
       <button
         class="sftp-grip"
         aria-label="拖动调整面板宽度（也可聚焦后按左右方向键）"
@@ -595,7 +603,8 @@
         <button onmousedown={noFocus} onclick={() => showSftp = false} aria-label="关闭文件面板">✕</button>
       </div>
       <SftpBrowser sid={sessionId} {profileId} password={sessionPassword} wide={sftpWide} histMax={prefSftpHist}
-                   confirmDelete={prefConfirmSftpDelete} confirmOverwrite={prefConfirmSftpOverwrite} />
+                   confirmDelete={prefConfirmSftpDelete} confirmOverwrite={prefConfirmSftpOverwrite}
+                   onActiveTransfersChange={(n) => (sftpActiveTransfers = n)} />
     </div>
   {/if}
   {#if showFwd}
@@ -642,10 +651,12 @@
   {/if}
   {#if !isLocal}
   <div class="tools-rail">
-    <button class="ptool" class:open={showSftp && prefSftpWindow !== 'window'} onmousedown={noFocus}
-            onclick={() => { if (prefSftpWindow === 'window') void openSftpWindow(); else showSftp = !showSftp; }}
+    <button class="ptool" class:open={showSftp && prefSftpWindow !== 'window'} class:busy={!showSftp && sftpActiveTransfers > 0}
+            onmousedown={noFocus}
+            onclick={toggleSftpPanel}
             disabled={sftpOpening}
-            title={prefSftpWindow === 'window' ? 'SFTP 独立窗口' : '文件传输面板'}>📁</button>
+            title={prefSftpWindow === 'window' ? 'SFTP 独立窗口'
+              : sftpActiveTransfers > 0 ? `${sftpActiveTransfers} 个传输进行中` : '文件传输面板'}>📁</button>
     <button class="ptool" onmousedown={noFocus} onclick={() => void openFilesWindow()}
             disabled={filesOpening} title="远程文件浏览器（独立窗口）" aria-label="远程文件浏览器">🗂</button>
     <button class="ptool" class:open={showFwd} onmousedown={noFocus} onclick={() => showFwd = !showFwd} title="端口转发面板">⇄</button>
@@ -678,6 +689,7 @@
   .findbar button { padding: 2px 10px; }
   /* 面板让开图标列（30px）+ 4px 缝，否则盖住图标右半边 */
   .sftp-side { position: absolute; right: 34px; top: 0; bottom: 0; width: 580px; min-width: 420px; border-left: 1px solid #333; display: flex; flex-direction: column; background: #161616; z-index: 20; box-shadow: -8px 0 20px rgba(0, 0, 0, 0.4); }
+  .sftp-side.hidden { display: none; }
   .sftp-grip { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px; cursor: ew-resize; z-index: 1;
     padding: 0; border: none; background: none; }
   .sftp-grip:hover, .sftp-grip:focus-visible { background: #8ab4f855; outline: none; }
@@ -686,6 +698,8 @@
   .sftp-head button { background: none; border: none; color: #999; cursor: pointer; }
   .ptool { width: 100%; box-sizing: border-box; text-align: center; background: #222c; border: 1px solid #3a3a3a; color: #8ab4f8; cursor: pointer; border-radius: 6px; padding: 3px 0; font-size: 13px; }
   .ptool.open { color: #101010; background: #8ab4f8; }
+  .ptool.busy { position: relative; }
+  .ptool.busy::after { content: ''; position: absolute; top: 1px; right: 2px; width: 6px; height: 6px; border-radius: 50%; background: #4fd6be; }
   .ptool:hover { border-color: #8ab4f8; }
   /* 图标改竖排、与终端并排占独立一列（定宽 30px），不再悬在文字上方 */
   .tools-rail { flex-shrink: 0; width: 30px; display: flex; flex-direction: column; gap: 4px; padding: 6px 0 0; }

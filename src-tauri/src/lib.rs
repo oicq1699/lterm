@@ -191,6 +191,7 @@ pub fn run() {
             sftp::sftp_preview_save,
             sftp::sftp_search_files,
             sftp::sftp_search_text,
+            sftp::sftp_search_cancel,
             sftp::sftp_mkdir,
             sftp::sftp_remove,
             sftp::sftp_rename,

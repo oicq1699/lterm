@@ -12,8 +12,10 @@
     confirmOverwrite?: boolean;
     /** 后端已在校验通过后打开 SFTP（独立窗口场景），跳过认证 */
     preAuthenticated?: boolean;
+    /** 运行中的传输数量变化（内嵌面板据此避免自动收起） */
+    onActiveTransfersChange?: (n: number) => void;
   };
-  let { sid, profileId, password, wide = false, histMax = 8, confirmDelete = true, confirmOverwrite = false, preAuthenticated = false }: Props = $props();
+  let { sid, profileId, password, wide = false, histMax = 8, confirmDelete = true, confirmOverwrite = false, preAuthenticated = false, onActiveTransfersChange }: Props = $props();
 
   const instanceTag = crypto.randomUUID();
 
@@ -57,6 +59,14 @@
   let localAnchor = $state<string | null>(null);
   let remoteAnchor = $state<string | null>(null);
   let transfers = $state<Transfer[]>([]);
+  let lastActiveTransfers = -1;
+  $effect(() => {
+    const n = transfers.filter((t) => t.state === 'run').length;
+    if (n !== lastActiveTransfers) {
+      lastActiveTransfers = n;
+      onActiveTransfersChange?.(n);
+    }
+  });
   let localHist = $state<string[]>([]);
   let remoteHist = $state<string[]>([]);
   let openHist = $state<'' | 'local' | 'remote'>('');

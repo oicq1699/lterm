@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -68,9 +69,19 @@ pub struct SearchOutcome {
     pub hits: Vec<SearchHit>,
     /// 达到条数/条目/文件/深度上限，或跳过了超大文件
     pub truncated: bool,
+    pub cancelled: bool,
     pub scanned: u64,
     /// 无权限等被跳过的目录/文件数
     pub skipped: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchProgress {
+    search_id: String,
+    scanned: u64,
+    files: u64,
+    hits: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -257,13 +268,17 @@ pub enum SftpJob {
         reply: oneshot::Sender<Result<SaveOutcome, String>>,
     },
     SearchFiles {
+        search_id: String,
         root: String,
         query: String,
         case_sensitive: bool,
         whole_match: bool,
+        recursive: bool,
+        cancel: Arc<AtomicBool>,
         reply: oneshot::Sender<Result<SearchOutcome, String>>,
     },
     SearchText {
+        search_id: String,
         root: String,
         query: String,
         filter: String,
@@ -271,6 +286,8 @@ pub enum SftpJob {
         case_sensitive: bool,
         whole_match: bool,
         encoding: String,
+        recursive: bool,
+        cancel: Arc<AtomicBool>,
         reply: oneshot::Sender<Result<SearchOutcome, String>>,
     },
 }
@@ -278,6 +295,8 @@ pub enum SftpJob {
 #[derive(Default)]
 pub struct SftpRegistry {
     pub entries: HashMap<String, mpsc::UnboundedSender<SftpJob>>,
+    /// 进行中的搜索：search_id -> 取消标记
+    pub searches: HashMap<String, Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -410,17 +429,46 @@ pub fn spawn_worker(
                         let _ = reply.send(save_text_core(&sftp, &path, data, expect_mtime, expect_size, force).await);
                     });
                 }
-                SftpJob::SearchFiles { root, query, case_sensitive, whole_match, reply } => {
+                SftpJob::SearchFiles { search_id, root, query, case_sensitive, whole_match, recursive, cancel, reply } => {
                     let sftp = sftp.clone();
+                    let app = app.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = reply.send(search_files_core(&sftp, &root, &query, case_sensitive, whole_match).await);
+                        let mut last = std::time::Instant::now();
+                        let mut prog = move |scanned: u64, files: u64, hits: u64| {
+                            if last.elapsed().as_millis() >= 150 {
+                                last = std::time::Instant::now();
+                                let _ = app.emit(
+                                    "sftp-search-progress",
+                                    SearchProgress { search_id: search_id.clone(), scanned, files, hits },
+                                );
+                            }
+                        };
+                        let _ = reply.send(
+                            search_files_core(&sftp, &root, &query, case_sensitive, whole_match, recursive, &cancel, &mut prog).await,
+                        );
                     });
                 }
-                SftpJob::SearchText { root, query, filter, include_binary, case_sensitive, whole_match, encoding, reply } => {
+                SftpJob::SearchText {
+                    search_id, root, query, filter, include_binary, case_sensitive, whole_match, encoding, recursive, cancel, reply,
+                } => {
                     let sftp = sftp.clone();
+                    let app = app.clone();
                     tauri::async_runtime::spawn(async move {
+                        let mut last = std::time::Instant::now();
+                        let mut prog = move |scanned: u64, files: u64, hits: u64| {
+                            if last.elapsed().as_millis() >= 150 {
+                                last = std::time::Instant::now();
+                                let _ = app.emit(
+                                    "sftp-search-progress",
+                                    SearchProgress { search_id: search_id.clone(), scanned, files, hits },
+                                );
+                            }
+                        };
                         let _ = reply.send(
-                            search_text_core(&sftp, &root, &query, &filter, include_binary, case_sensitive, whole_match, &encoding).await,
+                            search_text_core(
+                                &sftp, &root, &query, &filter, include_binary,
+                                case_sensitive, whole_match, &encoding, recursive, &cancel, &mut prog,
+                            ).await,
                         );
                     });
                 }
@@ -1162,6 +1210,9 @@ pub async fn search_files_core(
     query: &str,
     case_sensitive: bool,
     whole_match: bool,
+    recursive: bool,
+    cancel: &AtomicBool,
+    progress: &mut (dyn FnMut(u64, u64, u64) + Send),
 ) -> Result<SearchOutcome, String> {
     let needle = if case_sensitive {
         query.trim().to_string()
@@ -1185,45 +1236,68 @@ pub async fn search_files_core(
     let mut stack = vec![(root, 0usize)];
     let mut hits = Vec::new();
     let mut truncated = false;
+    let mut cancelled = false;
     let mut scanned = 0u64;
     let mut skipped = 0u64;
+    let mut files = 0u64;
+    let mut since_progress = 0u32;
     'walk: while let Some((dir, depth)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
         if scanned >= SEARCH_MAX_ENTRIES {
             truncated = true;
             break;
         }
-        let entries = match remote_list(sftp, &dir).await {
+        // 直接用 read_dir：不再对每个子目录 canonicalize、也不 stat 软链接，少几十次往返
+        let mut rd = match sftp.read_dir(&dir).await {
             Ok(v) => v,
             Err(_) => {
                 skipped += 1;
                 continue;
             }
         };
-        for en in entries {
+        while let Some(e) = rd.next() {
             scanned += 1;
-            if en.is_dir {
-                if en.is_link {
-                    continue; // 不追软链接目录，防环
-                }
-                if depth < SEARCH_MAX_DEPTH {
-                    stack.push((en.path, depth + 1));
-                } else {
-                    truncated = true;
+            let emeta = e.metadata();
+            if emeta.is_symlink() {
+                continue; // 不追软链接，防环且省 stat
+            }
+            let name = e.file_name();
+            let path = e.path();
+            if emeta.is_dir() {
+                if recursive {
+                    if depth < SEARCH_MAX_DEPTH {
+                        stack.push((path, depth + 1));
+                    } else {
+                        truncated = true;
+                    }
                 }
                 continue;
             }
-            let name_cmp = if case_sensitive { en.name.clone() } else { en.name.to_lowercase() };
+            files += 1;
+            let name_cmp = if case_sensitive { name.clone() } else { name.to_lowercase() };
             let matched = if whole_match { name_cmp == needle } else { name_cmp.contains(&needle) };
             if matched {
                 hits.push(SearchHit {
-                    path: en.path,
-                    name: en.name,
-                    size: en.size,
+                    path,
+                    name,
+                    size: emeta.size.unwrap_or(0),
                     line: None,
                     snippet: None,
                 });
                 if hits.len() >= SEARCH_MAX_HITS {
                     truncated = true;
+                    break 'walk;
+                }
+            }
+            since_progress += 1;
+            if since_progress >= 100 {
+                since_progress = 0;
+                progress(scanned, files, hits.len() as u64);
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
                     break 'walk;
                 }
             }
@@ -1234,7 +1308,7 @@ pub async fn search_files_core(
         }
     }
     hits.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(SearchOutcome { hits, truncated, scanned, skipped })
+    Ok(SearchOutcome { hits, truncated, cancelled, scanned, skipped })
 }
 
 pub async fn search_text_core(
@@ -1246,6 +1320,9 @@ pub async fn search_text_core(
     case_sensitive: bool,
     whole_match: bool,
     encoding: &str,
+    recursive: bool,
+    cancel: &AtomicBool,
+    progress: &mut (dyn FnMut(u64, u64, u64) + Send),
 ) -> Result<SearchOutcome, String> {
     let needle = if case_sensitive {
         query.trim().to_string()
@@ -1272,46 +1349,61 @@ pub async fn search_text_core(
     let mut stack = vec![(root, 0usize)];
     let mut hits = Vec::new();
     let mut truncated = false;
+    let mut cancelled = false;
     let mut scanned = 0u64;
     let mut skipped = 0u64;
     let mut files_read = 0u64;
     'walk: while let Some((dir, depth)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
         if scanned >= SEARCH_MAX_ENTRIES {
             truncated = true;
             break;
         }
-        let entries = match remote_list(sftp, &dir).await {
+        let mut rd = match sftp.read_dir(&dir).await {
             Ok(v) => v,
             Err(_) => {
                 skipped += 1;
                 continue;
             }
         };
-        for en in entries {
+        while let Some(e) = rd.next() {
             scanned += 1;
-            if en.is_dir {
-                if en.is_link {
-                    continue;
-                }
-                if depth < SEARCH_MAX_DEPTH {
-                    stack.push((en.path, depth + 1));
-                } else {
-                    truncated = true;
+            let emeta = e.metadata();
+            if emeta.is_symlink() {
+                continue;
+            }
+            let name = e.file_name();
+            let path = e.path();
+            if emeta.is_dir() {
+                if recursive {
+                    if depth < SEARCH_MAX_DEPTH {
+                        stack.push((path, depth + 1));
+                    } else {
+                        truncated = true;
+                    }
                 }
                 continue;
             }
-            if !name_matches_filter(&en.name, &pats) {
+            if !name_matches_filter(&name, &pats) {
                 continue;
             }
-            if en.size > SEARCH_MAX_FILE_BYTES {
+            let size = emeta.size.unwrap_or(0);
+            if size > SEARCH_MAX_FILE_BYTES {
                 truncated = true; // 只搜前 1 MiB，结果可能不完整
             }
             if files_read >= SEARCH_MAX_FILES {
                 truncated = true;
                 break 'walk;
             }
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break 'walk;
+            }
             files_read += 1;
-            let mut rf = match sftp.open(&en.path).await {
+            let mut rf = match sftp.open(&path).await {
                 Ok(f) => f,
                 Err(_) => {
                     skipped += 1;
@@ -1332,6 +1424,7 @@ pub async fn search_text_core(
                 data.truncate(SEARCH_MAX_FILE_BYTES as usize);
             }
             if !include_binary && looks_binary(&data) {
+                progress(scanned, files_read, hits.len() as u64);
                 continue;
             }
             let (text, _, _) = enc.decode(&data);
@@ -1341,9 +1434,9 @@ pub async fn search_text_core(
             }
             for (line, snippet) in matches {
                 hits.push(SearchHit {
-                    path: en.path.clone(),
-                    name: en.name.clone(),
-                    size: en.size,
+                    path: path.clone(),
+                    name: name.clone(),
+                    size,
                     line: Some(line),
                     snippet: Some(snippet),
                 });
@@ -1352,6 +1445,11 @@ pub async fn search_text_core(
                     break 'walk;
                 }
             }
+            progress(scanned, files_read, hits.len() as u64);
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break 'walk;
+            }
             if scanned >= SEARCH_MAX_ENTRIES {
                 truncated = true;
                 break 'walk;
@@ -1359,7 +1457,7 @@ pub async fn search_text_core(
         }
     }
     hits.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(SearchOutcome { hits, truncated, scanned, skipped })
+    Ok(SearchOutcome { hits, truncated, cancelled, scanned, skipped })
 }
 
 // ---------- Tauri 命令 ----------
@@ -1635,22 +1733,44 @@ pub async fn sftp_preview_save(
 pub async fn sftp_search_files(
     registry: State<'_, Mutex<SftpRegistry>>,
     sid: String,
+    search_id: String,
     root: String,
     query: String,
     case_sensitive: bool,
     whole_match: bool,
+    recursive: bool,
 ) -> Result<SearchOutcome, String> {
-    let tx = job_tx(&registry, &sid)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let tx = {
+        let mut guard = registry.lock().unwrap();
+        let tx = guard.entries.get(&sid).cloned().ok_or_else(|| "该会话未打开 SFTP".to_string())?;
+        guard.searches.insert(search_id.clone(), cancel.clone());
+        tx
+    };
     let (r, rx) = oneshot::channel();
-    tx.send(SftpJob::SearchFiles { root, query, case_sensitive, whole_match, reply: r })
-        .map_err(|_| "SFTP worker 已退出".to_string())?;
-    rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
+    if tx.send(SftpJob::SearchFiles {
+        search_id: search_id.clone(),
+        root,
+        query,
+        case_sensitive,
+        whole_match,
+        recursive,
+        cancel,
+        reply: r,
+    }).is_err() {
+        registry.lock().unwrap().searches.remove(&search_id);
+        return Err("SFTP worker 已退出".to_string());
+    }
+    let res = rx.await.map_err(|_| "SFTP 响应丢失".to_string())?;
+    registry.lock().unwrap().searches.remove(&search_id);
+    res
 }
 
 #[tauri::command]
 pub async fn sftp_search_text(
     registry: State<'_, Mutex<SftpRegistry>>,
     sid: String,
+    search_id: String,
     root: String,
     query: String,
     filter: String,
@@ -1658,12 +1778,42 @@ pub async fn sftp_search_text(
     case_sensitive: bool,
     whole_match: bool,
     encoding: String,
+    recursive: bool,
 ) -> Result<SearchOutcome, String> {
-    let tx = job_tx(&registry, &sid)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let tx = {
+        let mut guard = registry.lock().unwrap();
+        let tx = guard.entries.get(&sid).cloned().ok_or_else(|| "该会话未打开 SFTP".to_string())?;
+        guard.searches.insert(search_id.clone(), cancel.clone());
+        tx
+    };
     let (r, rx) = oneshot::channel();
-    tx.send(SftpJob::SearchText { root, query, filter, include_binary, case_sensitive, whole_match, encoding, reply: r })
-        .map_err(|_| "SFTP worker 已退出".to_string())?;
-    rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
+    if tx.send(SftpJob::SearchText {
+        search_id: search_id.clone(),
+        root,
+        query,
+        filter,
+        include_binary,
+        case_sensitive,
+        whole_match,
+        encoding,
+        recursive,
+        cancel,
+        reply: r,
+    }).is_err() {
+        registry.lock().unwrap().searches.remove(&search_id);
+        return Err("SFTP worker 已退出".to_string());
+    }
+    let res = rx.await.map_err(|_| "SFTP 响应丢失".to_string())?;
+    registry.lock().unwrap().searches.remove(&search_id);
+    res
+}
+
+#[tauri::command]
+pub fn sftp_search_cancel(registry: State<'_, Mutex<SftpRegistry>>, search_id: String) {
+    if let Some(flag) = registry.lock().unwrap().searches.get(&search_id) {
+        flag.store(true, Ordering::Relaxed);
+    }
 }
 
 #[tauri::command]
