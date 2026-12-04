@@ -5,7 +5,7 @@
 //! 路径支持 ~ 写法，用来验证展开逻辑）。
 
 use lterm_lib::auth;
-use lterm_lib::sftp::{download_core, download_tree, preview_core, remote_list, remote_remove, save_text_core, search_files_core, search_text_core, upload_core, upload_tree};
+use lterm_lib::sftp::{download_core, download_tree, preview_core, remote_list, remote_remove, save_text_core, search_files_exec, search_text_exec, stat_core, upload_core, upload_tree};
 use lterm_lib::store::{AuthMethod, ServerProfile};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use russh::client;
@@ -289,23 +289,30 @@ async fn real_sftp_search_files_and_text() {
     // “中文命中\n” 的 GBK 字节
     put(&sftp, &tmp, &format!("{dir}/gbk.txt"), "gbk.txt", &[0xd6, 0xd0, 0xce, 0xc4, 0xc3, 0xfc, 0xd6, 0xd0, 0x0a]).await;
 
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let mut prog = |_: u64, _: u64, _: u64| {};
+    // 完整路径定位用的 stat
+    let info = stat_core(&sftp, &dir).await.unwrap();
+    assert!(info.is_dir);
+    assert_eq!(info.name, "lterm_search_test");
+    let info = stat_core(&sftp, &format!("{dir}/hello.txt")).await.unwrap();
+    assert!(!info.is_dir);
+    assert_eq!(info.name, "hello.txt");
 
-    let found = search_files_core(&sftp, &dir, "hello", false, false, true, &cancel, &mut prog).await.unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+
+    let found = search_files_exec(&sftp, &handle, &dir, "hello", false, false, true, &cancel).await.unwrap();
     assert_eq!(found.hits.len(), 1);
     assert_eq!(found.hits[0].name, "hello.txt");
     // 文件名匹配同样支持大小写与完整匹配
-    assert_eq!(search_files_core(&sftp, &dir, "HELLO", true, false, true, &cancel, &mut prog).await.unwrap().hits.len(), 0);
-    assert_eq!(search_files_core(&sftp, &dir, "HELLO", false, false, true, &cancel, &mut prog).await.unwrap().hits.len(), 1);
-    assert_eq!(search_files_core(&sftp, &dir, "hello", false, true, true, &cancel, &mut prog).await.unwrap().hits.len(), 0);
-    assert_eq!(search_files_core(&sftp, &dir, "hello.txt", false, true, true, &cancel, &mut prog).await.unwrap().hits.len(), 1);
+    assert_eq!(search_files_exec(&sftp, &handle, &dir, "HELLO", true, false, true, &cancel).await.unwrap().hits.len(), 0);
+    assert_eq!(search_files_exec(&sftp, &handle, &dir, "HELLO", false, false, true, &cancel).await.unwrap().hits.len(), 1);
+    assert_eq!(search_files_exec(&sftp, &handle, &dir, "hello", false, true, true, &cancel).await.unwrap().hits.len(), 0);
+    assert_eq!(search_files_exec(&sftp, &handle, &dir, "hello.txt", false, true, true, &cancel).await.unwrap().hits.len(), 1);
     // 非递归时不应进入 sub/
-    assert_eq!(search_files_core(&sftp, &dir, "inner", false, false, false, &cancel, &mut prog).await.unwrap().hits.len(), 0);
-    assert_eq!(search_files_core(&sftp, &dir, "inner", false, false, true, &cancel, &mut prog).await.unwrap().hits.len(), 1);
+    assert_eq!(search_files_exec(&sftp, &handle, &dir, "inner", false, false, false, &cancel).await.unwrap().hits.len(), 0);
+    assert_eq!(search_files_exec(&sftp, &handle, &dir, "inner", false, false, true, &cancel).await.unwrap().hits.len(), 1);
 
     // 默认只搜文本 + 过滤 *.txt,*.java：skip.md、gbk.txt 的 GBK 字节与二进制 blob.bin 都不应命中
-    let found = search_text_core(&sftp, &dir, "needle", "*.txt,*.java", false, false, false, "utf-8", true, &cancel, &mut prog).await.unwrap();
+    let found = search_text_exec(&sftp, &handle, &dir, "needle", "*.txt,*.java", false, false, false, "utf-8", true, &cancel).await.unwrap();
     assert_eq!(found.hits.len(), 4, "hello(1)+multi(2)+inner(1)");
     let hello = found.hits.iter().find(|h| h.name == "hello.txt").unwrap();
     assert_eq!(hello.line, Some(2));
@@ -317,18 +324,23 @@ async fn real_sftp_search_files_and_text() {
     assert_eq!(found.hits.iter().filter(|h| h.name == "inner.java").count(), 1);
 
     // 大小写 / 整词
-    assert_eq!(search_text_core(&sftp, &dir, "NEEDLE", "*.txt,*.java", false, true, false, "utf-8", true, &cancel, &mut prog).await.unwrap().hits.len(), 0);
-    assert_eq!(search_text_core(&sftp, &dir, "need", "*.txt,*.java", false, false, true, "utf-8", true, &cancel, &mut prog).await.unwrap().hits.len(), 0);
-    assert_eq!(search_text_core(&sftp, &dir, "needle", "*.txt,*.java", false, false, true, "utf-8", true, &cancel, &mut prog).await.unwrap().hits.len(), 4);
+    assert_eq!(search_text_exec(&sftp, &handle, &dir, "NEEDLE", "*.txt,*.java", false, true, false, "utf-8", true, &cancel).await.unwrap().hits.len(), 0);
+    assert_eq!(search_text_exec(&sftp, &handle, &dir, "need", "*.txt,*.java", false, false, true, "utf-8", true, &cancel).await.unwrap().hits.len(), 0);
+    assert_eq!(search_text_exec(&sftp, &handle, &dir, "needle", "*.txt,*.java", false, false, true, "utf-8", true, &cancel).await.unwrap().hits.len(), 4);
 
-    // 指定 GBK 后可以搜到中文；按 UTF-8 解则搜不到
-    let gbk_hits = search_text_core(&sftp, &dir, "中文", "gbk.txt", false, false, false, "gbk", true, &cancel, &mut prog).await.unwrap();
-    assert_eq!(gbk_hits.hits.len(), 1);
-    assert_eq!(gbk_hits.hits[0].line, Some(1));
-    assert_eq!(search_text_core(&sftp, &dir, "中文", "gbk.txt", false, false, false, "utf-8", true, &cancel, &mut prog).await.unwrap().hits.len(), 0);
+    // 指定 GBK 后可以搜到中文；按 UTF-8 解则搜不到（非 UTF-8 需要 rg，环境没有则跳过）
+    match search_text_exec(&sftp, &handle, &dir, "中文", "gbk.txt", false, false, false, "gbk", true, &cancel).await {
+        Ok(o) => {
+            assert_eq!(o.hits.len(), 1);
+            assert_eq!(o.hits[0].line, Some(1));
+        }
+        Err(e) if e.contains("ripgrep") => eprintln!("跳过 GBK 用例：环境未安装 ripgrep"),
+        Err(e) => panic!("GBK 搜索失败: {e}"),
+    }
+    assert_eq!(search_text_exec(&sftp, &handle, &dir, "中文", "gbk.txt", false, false, false, "utf-8", true, &cancel).await.unwrap().hits.len(), 0);
 
     // 显式包含二进制并只过滤 *.bin
-    let found = search_text_core(&sftp, &dir, "needle", "*.bin", true, false, false, "utf-8", true, &cancel, &mut prog).await.unwrap();
+    let found = search_text_exec(&sftp, &handle, &dir, "needle", "*.bin", true, false, false, "utf-8", true, &cancel).await.unwrap();
     assert_eq!(found.hits.len(), 1);
     assert_eq!(found.hits[0].name, "blob.bin");
     assert_eq!(found.hits[0].line, Some(1));

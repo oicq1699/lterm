@@ -1,7 +1,6 @@
 <script lang="ts">
   import { tick, onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { SvelteSet } from 'svelte/reactivity';
   import FilePreview from './FilePreview.svelte';
 
@@ -19,6 +18,7 @@
   type SearchOutcome = { hits: SearchHit[]; truncated: boolean; cancelled: boolean; scanned: number; skipped: number };
   type SearchMode = 'name' | 'text';
   type FileTab = { id: number; path: string; name: string; line?: number };
+  type PathInfo = { path: string; name: string; is_dir: boolean };
 
   const MAX_ROWS_PER_DIR = 3000;
   const MAX_DEPTH = 32;
@@ -38,6 +38,9 @@
   let ready = $state(false);
   let fatal = $state('');
   const editingTabs = new SvelteSet<number>();
+  let jumpPath = $state('');
+  let jumpError = $state('');
+  let jumping = $state(false);
 
   let searchOpen = $state(false);
   let searchMode = $state<SearchMode>('name');
@@ -60,11 +63,8 @@
   let searchScanned = $state(0);
   let searchSkipped = $state(0);
   let searchId = '';
-  let searchProgress = $state({ scanned: 0, files: 0, hits: 0 });
   let searchInputEl: HTMLInputElement | undefined = $state();
   let searchSeq = 0;
-  let unlistenProgress: UnlistenFn | undefined;
-  let unmounted = false;
   const expandedGroups = new SvelteSet<string>();
 
   const hitGroups = $derived.by(() => {
@@ -277,6 +277,52 @@
     return i <= 0 ? '/' : p.slice(0, i);
   }
 
+  // 展开目标目录的所有祖先并展开目录自身，用于“输入完整路径定位”
+  async function revealDir(dir: string) {
+    if (!dir || dir === '/') {
+      activePath = '/';
+      await scrollToPath('/');
+      return;
+    }
+    const segs = dir.split('/').filter(Boolean);
+    let cur = '';
+    for (const seg of segs) {
+      cur += '/' + seg;
+      if (!childEntries[cur]) {
+        try {
+          const list = await listDir(cur);
+          childEntries = { ...childEntries, [cur]: list };
+        } catch {
+          break;
+        }
+      }
+      expanded.add(cur);
+    }
+    activePath = dir;
+    await scrollToPath(dir);
+  }
+
+  async function jumpToPath() {
+    const p = jumpPath.trim();
+    if (!p || jumping) return;
+    jumping = true;
+    jumpError = '';
+    try {
+      const info = await invoke<PathInfo>('sftp_stat', { sid, path: p });
+      if (info.is_dir) {
+        await revealDir(info.path);
+      } else {
+        await revealDir(parentDirOf(info.path));
+        openFile(info.path, info.name);
+        await scrollToPath(info.path);
+      }
+    } catch (e) {
+      jumpError = String(e);
+    } finally {
+      jumping = false;
+    }
+  }
+
   // 默认搜索当前选中目录：选中的是目录就用它，是文件就用其父目录
   function currentSearchDir(): string {
     const active = rows.find((r) => r.path === activePath);
@@ -302,7 +348,6 @@
     searchTruncated = false;
     searchCancelled = false;
     stopping = false;
-    searchProgress = { scanned: 0, files: 0, hits: 0 };
     searchSel = '';
     expandedGroups.clear();
     await tick();
@@ -338,7 +383,6 @@
     searchScanned = 0;
     searchSkipped = 0;
     searchTruncated = false;
-    searchProgress = { scanned: 0, files: 0, hits: 0 };
     searchSel = '';
     expandedGroups.clear();
   }
@@ -358,7 +402,6 @@
     searchTruncated = false;
     searchScanned = 0;
     searchSkipped = 0;
-    searchProgress = { scanned: 0, files: 0, hits: 0 };
     searchSel = '';
     expandedGroups.clear();
     try {
@@ -378,7 +421,6 @@
       searchCancelled = r.cancelled;
       searchScanned = r.scanned;
       searchSkipped = r.skipped;
-      searchProgress = { scanned: r.scanned, files: searchProgress.files, hits: r.hits.length };
       searchDone = true;
       if (searchMode === 'text') {
         for (const h of r.hits) expandedGroups.add(h.path);
@@ -430,18 +472,9 @@
 
   onMount(() => {
     window.addEventListener('keydown', onSearchKeydown, true);
-    void listen<{ searchId: string; scanned: number; files: number; hits: number }>('sftp-search-progress', (ev) => {
-      if (!searching || ev.payload.searchId !== searchId) return;
-      searchProgress = { scanned: ev.payload.scanned, files: ev.payload.files, hits: ev.payload.hits };
-    }).then((u) => {
-      if (unmounted) u();
-      else unlistenProgress = u;
-    });
   });
   onDestroy(() => {
-    unmounted = true;
     window.removeEventListener('keydown', onSearchKeydown, true);
-    unlistenProgress?.();
   });
 </script>
 
@@ -455,6 +488,13 @@
       {/if}
       <button title="刷新目录" onclick={() => void refresh()}>⟳</button>
     </div>
+    <div class="jumpbar">
+      <input class="jumpin" bind:value={jumpPath} placeholder="完整路径，回车定位/打开"
+             aria-label="按完整路径定位或打开"
+             onkeydown={(e) => { if (e.key === 'Enter') void jumpToPath(); }} />
+      <button class="jumpbtn" disabled={jumping} onclick={() => void jumpToPath()} title="定位或打开">{jumping ? '…' : '→'}</button>
+    </div>
+    {#if jumpError}<div class="jumperr">{jumpError}</div>{/if}
     {#if fatal}
       <div class="side-err">
         <div>{fatal}</div>
@@ -569,10 +609,11 @@
           <input type="checkbox" bind:checked={searchWhole} /> 完整匹配
         </label>
       </div>
+      <div class="searchhint">文件名搜索使用 fd/find，文本内容使用 rg/grep；推荐安装 ripgrep + fd（更快，且支持 GBK 等编码）。</div>
       <div class="searchstatus">
         {#if searching}
           <span class="spin2"></span>
-          <span>搜索中… 扫描 {searchProgress.scanned} 项 · 读 {searchProgress.files} 个文件 · 命中 {searchProgress.hits}</span>
+          <span>远端执行中…（文件名走 fd/find，内容走 rg/grep）</span>
           <span class="spacer2"></span>
           <button class="stopbtn" disabled={stopping} onclick={stopSearch}>{stopping ? '停止中…' : '停止'}</button>
         {:else if searchError}
@@ -583,10 +624,10 @@
             {#if searchHits.length}
               {searchMode === 'text' ? `${searchHits.length} 处匹配 · ${hitGroups.length} 个文件` : `${searchHits.length} 个文件`}
             {:else}没有匹配结果{/if}
-            · 扫描 {searchScanned} 项{searchSkipped ? ` · 跳过 ${searchSkipped}` : ''}{searchTruncated ? ' · 达到上限，结果可能不完整' : ''}
+            {searchTruncated ? ' · 达到上限，结果可能不完整' : ''}
           </span>
         {:else}
-          <span>Ctrl+Shift+F 打开；默认只搜当前目录，可勾选包含子目录；文件名结果双击打开，文本点击行号打开</span>
+          <span>Ctrl+Shift+F 打开；默认只搜当前目录，可勾选包含子目录</span>
         {/if}
       </div>
       <div class="searchlist">
@@ -601,7 +642,7 @@
                 <span class="hname">{h.name}</span>
                 <span class="hpath">{h.path}</span>
               </span>
-              <span class="hsz">{fmtSearchSize(h.size)}</span>
+              {#if h.size > 0}<span class="hsz">{fmtSearchSize(h.size)}</span>{/if}
             </button>
           {/each}
         {:else}
@@ -615,7 +656,7 @@
                   <span class="hpath">{g.path}</span>
                 </span>
                 <span class="hcount">{g.hits.length} 处</span>
-                <span class="hsz">{fmtSearchSize(g.size)}</span>
+                {#if g.size > 0}<span class="hsz">{fmtSearchSize(g.size)}</span>{/if}
               </button>
               {#if expandedGroups.has(g.path)}
                 {#each g.hits as h (h.path + ':' + (h.line ?? 0))}
@@ -642,6 +683,12 @@
   .side-head button { background: none; border: none; color: #8ab4f8; cursor: pointer; font-size: 13px; padding: 2px 6px; border-radius: 4px; }
   .side-head button:hover:not(:disabled) { background: #232323; }
   .side-head button:disabled { color: #555; cursor: default; }
+  .jumpbar { display: flex; gap: 4px; padding: 4px 6px; border-bottom: 1px solid #2a2a2a; }
+  .jumpin { flex: 1; min-width: 0; padding: 3px 6px; background: #222; border: 1px solid #444; border-radius: 4px; color: #ddd; font-size: 11px; outline: none; }
+  .jumpin:focus { border-color: #8ab4f8; }
+  .jumpbtn { padding: 2px 8px; border-radius: 4px; border: 1px solid #444; background: #2a2a2a; color: #8ab4f8; cursor: pointer; font-size: 12px; }
+  .jumpbtn:disabled { opacity: .5; cursor: default; }
+  .jumperr { padding: 2px 8px; color: #e57373; font-size: 11px; word-break: break-all; }
   .side-msg { padding: 14px; color: #777; }
   .side-err { padding: 14px; color: #e57373; display: flex; flex-direction: column; gap: 10px; }
   .side-err button { align-self: flex-start; background: #232323; border: 1px solid #3a3a3a; color: #ccc; border-radius: 5px; padding: 3px 10px; cursor: pointer; }
@@ -700,7 +747,8 @@
   .senc:focus { border-color: #8ab4f8; }
   .ck2 { cursor: pointer; }
   .searchstatus { padding: 4px 12px 8px; color: #888; font-size: 12px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .serr { color: #e57373; }
+  .searchhint { padding: 0 12px 4px; color: #666; font-size: 11px; }
+  .serr { color: #e57373; white-space: pre-wrap; }
   .spacer2 { flex: 1; }
   .stopbtn { padding: 2px 10px; border-radius: 5px; border: 1px solid #6b2b2b; background: #4a1d1d; color: #f0a0a0; font-size: 12px; cursor: pointer; }
   .stopbtn:disabled { opacity: .5; cursor: default; }

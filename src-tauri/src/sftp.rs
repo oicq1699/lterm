@@ -54,6 +54,13 @@ pub struct SaveOutcome {
 }
 
 #[derive(Clone, Serialize)]
+pub struct PathInfo {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+#[derive(Clone, Serialize)]
 pub struct SearchHit {
     pub path: String,
     pub name: String,
@@ -73,15 +80,6 @@ pub struct SearchOutcome {
     pub scanned: u64,
     /// 无权限等被跳过的目录/文件数
     pub skipped: u64,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SearchProgress {
-    search_id: String,
-    scanned: u64,
-    files: u64,
-    hits: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -267,8 +265,11 @@ pub enum SftpJob {
         force: bool,
         reply: oneshot::Sender<Result<SaveOutcome, String>>,
     },
+    Stat {
+        path: String,
+        reply: oneshot::Sender<Result<PathInfo, String>>,
+    },
     SearchFiles {
-        search_id: String,
         root: String,
         query: String,
         case_sensitive: bool,
@@ -278,7 +279,6 @@ pub enum SftpJob {
         reply: oneshot::Sender<Result<SearchOutcome, String>>,
     },
     SearchText {
-        search_id: String,
         root: String,
         query: String,
         filter: String,
@@ -341,10 +341,10 @@ pub fn spawn_worker(
     guards: Vec<crate::jump::JumpGuard>,
 ) -> mpsc::UnboundedSender<SftpJob> {
     let sftp = Arc::new(session);
+    let handle = Arc::new(keepalive);
     let (tx, mut rx) = mpsc::unbounded_channel::<SftpJob>();
     let registry_sid = sid.clone();
     tauri::async_runtime::spawn(async move {
-        let _keepalive = keepalive;
         let _guards = guards;
         let mut transfers: HashMap<String, oneshot::Sender<()>> = HashMap::new();
         while let Some(job) = rx.recv().await {
@@ -429,45 +429,33 @@ pub fn spawn_worker(
                         let _ = reply.send(save_text_core(&sftp, &path, data, expect_mtime, expect_size, force).await);
                     });
                 }
-                SftpJob::SearchFiles { search_id, root, query, case_sensitive, whole_match, recursive, cancel, reply } => {
+                SftpJob::Stat { path, reply } => {
                     let sftp = sftp.clone();
-                    let app = app.clone();
                     tauri::async_runtime::spawn(async move {
-                        let mut last = std::time::Instant::now();
-                        let mut prog = move |scanned: u64, files: u64, hits: u64| {
-                            if last.elapsed().as_millis() >= 150 {
-                                last = std::time::Instant::now();
-                                let _ = app.emit(
-                                    "sftp-search-progress",
-                                    SearchProgress { search_id: search_id.clone(), scanned, files, hits },
-                                );
-                            }
-                        };
+                        let _ = reply.send(stat_core(&sftp, &path).await);
+                    });
+                }
+                SftpJob::SearchFiles { root, query, case_sensitive, whole_match, recursive, cancel, reply } => {
+                    let sftp = sftp.clone();
+                    let handle = handle.clone();
+                    tauri::async_runtime::spawn(async move {
                         let _ = reply.send(
-                            search_files_core(&sftp, &root, &query, case_sensitive, whole_match, recursive, &cancel, &mut prog).await,
+                            search_files_exec(
+                                &sftp, &handle, &root, &query, case_sensitive, whole_match, recursive, &cancel,
+                            ).await,
                         );
                     });
                 }
                 SftpJob::SearchText {
-                    search_id, root, query, filter, include_binary, case_sensitive, whole_match, encoding, recursive, cancel, reply,
+                    root, query, filter, include_binary, case_sensitive, whole_match, encoding, recursive, cancel, reply,
                 } => {
                     let sftp = sftp.clone();
-                    let app = app.clone();
+                    let handle = handle.clone();
                     tauri::async_runtime::spawn(async move {
-                        let mut last = std::time::Instant::now();
-                        let mut prog = move |scanned: u64, files: u64, hits: u64| {
-                            if last.elapsed().as_millis() >= 150 {
-                                last = std::time::Instant::now();
-                                let _ = app.emit(
-                                    "sftp-search-progress",
-                                    SearchProgress { search_id: search_id.clone(), scanned, files, hits },
-                                );
-                            }
-                        };
                         let _ = reply.send(
-                            search_text_core(
-                                &sftp, &root, &query, &filter, include_binary,
-                                case_sensitive, whole_match, &encoding, recursive, &cancel, &mut prog,
+                            search_text_exec(
+                                &sftp, &handle, &root, &query, &filter, include_binary,
+                                case_sensitive, whole_match, &encoding, recursive, &cancel,
                             ).await,
                         );
                     });
@@ -1104,6 +1092,26 @@ pub async fn save_text_core(
 
 // ---------- 远端搜索 ----------
 
+/// 按完整路径定位：返回 canonical 路径、显示名、是否目录
+pub async fn stat_core(sftp: &SftpSession, path: &str) -> Result<PathInfo, String> {
+    let canon = sftp
+        .canonicalize(path)
+        .await
+        .map_err(|e| format!("路径不存在或无法访问: {e}"))?;
+    let meta = sftp
+        .metadata(&canon)
+        .await
+        .map_err(|e| format!("路径不存在或无法访问: {e}"))?;
+    let trimmed = canon.trim_end_matches('/');
+    let name = trimmed
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/")
+        .to_string();
+    Ok(PathInfo { path: canon, name, is_dir: meta.is_dir() })
+}
+
 fn parse_filter_patterns(filter: &str) -> Vec<String> {
     filter
         .split(',')
@@ -1112,115 +1120,268 @@ fn parse_filter_patterns(filter: &str) -> Vec<String> {
         .collect()
 }
 
-/// 只支持 * 和 ?，足够覆盖 *.txt 这类过滤
-fn glob_match(name: &str, pat: &str) -> bool {
-    let n: Vec<char> = name.chars().collect();
-    let p: Vec<char> = pat.chars().collect();
-    let (mut ni, mut pi) = (0usize, 0usize);
-    let mut star: Option<usize> = None;
-    let mut mark = 0usize;
-    while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            ni += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            pi += 1;
-            mark = ni;
-        } else if let Some(sp) = star {
-            pi = sp + 1;
-            mark += 1;
-            ni = mark;
-        } else {
-            return false;
+/// 单引号包裹；内部单引号按 POSIX shell 规则转义
+fn shell_quote(s: &str) -> String {
+    if s.is_empty() {
+        "''".to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// find -name 的 glob 字面量转义
+fn glob_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// fd / rg 的正则字面量转义
+fn regex_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if matches!(c, '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn basename_of(path: &str) -> String {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/")
+        .to_string()
+}
+
+fn make_snippet(line: &str) -> String {
+    let clean: String = line
+        .chars()
+        .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
+        .collect();
+    let mut s = clean.trim().to_string();
+    if s.chars().count() > 200 {
+        s = s.chars().take(200).collect::<String>() + "…";
+    }
+    s
+}
+
+fn filename_tools_hint() -> String {
+    concat!(
+        "远端未找到 fd 或 find，无法按文件名搜索。\n",
+        "请安装后重试：\n",
+        "Debian/Ubuntu: sudo apt install findutils fd-find（可执行名可能是 fdfind）\n",
+        "CentOS/RHEL: sudo dnf install findutils fd-find\n",
+        "Alpine: sudo apk add findutils fd\n",
+        "macOS: brew install findutils fd（GNU find 为 gfind）"
+    )
+    .to_string()
+}
+
+fn content_tools_hint() -> String {
+    concat!(
+        "远端未找到 ripgrep 或 grep，无法搜索文件内容。\n",
+        "请安装后重试（推荐 ripgrep，速度和编码支持更好）：\n",
+        "Debian/Ubuntu: sudo apt install ripgrep grep\n",
+        "CentOS/RHEL: sudo dnf install ripgrep grep\n",
+        "Alpine: sudo apk add ripgrep grep\n",
+        "macOS: brew install ripgrep grep"
+    )
+    .to_string()
+}
+
+fn need_rg_hint(encoding: &str) -> String {
+    format!(
+        "按 {encoding} 搜索需要 ripgrep（grep 回退仅支持 UTF-8）。\n请安装：\nDebian/Ubuntu: sudo apt install ripgrep\nCentOS/RHEL: sudo dnf install ripgrep\nAlpine: sudo apk add ripgrep\nmacOS: brew install ripgrep"
+    )
+}
+
+const EXEC_MAX_STDOUT: usize = 8 * 1024 * 1024;
+const EXEC_MAX_STDERR: usize = 64 * 1024;
+
+struct ExecResult {
+    stdout: Vec<u8>,
+    stderr: String,
+    code: i32,
+    cancelled: bool,
+    truncated: bool,
+}
+
+async fn exec_capture<H>(
+    handle: &russh::client::Handle<H>,
+    command: &str,
+    cancel: &AtomicBool,
+) -> Result<ExecResult, String>
+where
+    H: russh::client::Handler + Send + Sync,
+{
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("远端无法执行命令（可能只开放 SFTP）: {e}"))?;
+    channel
+        .exec(true, command)
+        .await
+        .map_err(|e| format!("远端拒绝执行命令: {e}"))?;
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut code: Option<i32> = None;
+    let mut cancelled = false;
+    let mut truncated = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            let _ = channel.close().await;
+            break;
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(250), channel.wait()).await {
+            Ok(Some(msg)) => match msg {
+                russh::ChannelMsg::Data { data } => {
+                    let room = EXEC_MAX_STDOUT.saturating_sub(stdout.len());
+                    if data.len() > room {
+                        stdout.extend_from_slice(&data[..room]);
+                        truncated = true;
+                        let _ = channel.close().await;
+                        break;
+                    }
+                    stdout.extend_from_slice(&data);
+                }
+                russh::ChannelMsg::ExtendedData { data, ext } if ext == 1 => {
+                    if stderr.len() < EXEC_MAX_STDERR {
+                        let room = EXEC_MAX_STDERR - stderr.len();
+                        stderr.extend_from_slice(&data[..data.len().min(room)]);
+                    }
+                }
+                russh::ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
+                russh::ChannelMsg::Close => break,
+                _ => {}
+            },
+            Ok(None) => break,
+            Err(_) => {}
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    Ok(ExecResult {
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        code: code.unwrap_or(0),
+        cancelled,
+        truncated,
+    })
 }
 
-fn name_matches_filter(name: &str, pats: &[String]) -> bool {
-    if pats.is_empty() {
-        return true;
+fn json_text(v: &serde_json::Value) -> Option<String> {
+    if let Some(s) = v.get("text").and_then(|x| x.as_str()) {
+        return Some(s.to_string());
     }
-    let lower = name.to_lowercase();
-    pats.iter().any(|p| glob_match(&lower, p))
+    if let Some(b) = v.get("bytes").and_then(|x| x.as_str()) {
+        if let Ok(bytes) = B64.decode(b) {
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    None
 }
 
-/// 返回文件内全部命中行（每文件最多 50 条），行号从 1 起；第二个返回值表示是否因限额截断
-fn find_lines(text: &str, needle: &str, case_sensitive: bool, whole: bool) -> (Vec<(u32, String)>, bool) {
-    let mut out = Vec::new();
-    for (i, raw) in text.split('\n').enumerate() {
-        let line = raw.trim_end_matches('\r');
-        if !line_matches(line, needle, case_sensitive, whole) {
+fn parse_rg_output(data: &[u8]) -> (Vec<SearchHit>, bool) {
+    let mut hits = Vec::new();
+    let mut truncated = false;
+    for line in data.split(|&b| b == b'\n') {
+        if line.is_empty() {
             continue;
         }
-        if out.len() >= SEARCH_MAX_MATCHES_PER_FILE {
-            return (out, true);
-        }
-        let clean: String = line
-            .chars()
-            .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
-            .collect();
-        let mut s = clean.trim().to_string();
-        if s.chars().count() > 200 {
-            s = s.chars().take(200).collect::<String>() + "…";
-        }
-        out.push(((i + 1) as u32, s));
-    }
-    (out, false)
-}
-
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-fn line_matches(line: &str, needle: &str, case_sensitive: bool, whole: bool) -> bool {
-    if whole {
-        let mut tok = String::new();
-        let hit = |t: &str| -> bool {
-            if t.is_empty() {
-                return false;
-            }
-            if case_sensitive { t == needle } else { t.to_lowercase() == needle }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
         };
-        for c in line.chars() {
-            if is_word_char(c) {
-                tok.push(c);
-            } else {
-                if hit(&tok) {
-                    return true;
-                }
-                tok.clear();
-            }
+        if v.get("type").and_then(|x| x.as_str()) != Some("match") {
+            continue;
         }
-        hit(&tok)
-    } else if case_sensitive {
-        line.contains(needle)
-    } else {
-        line.to_lowercase().contains(needle)
+        let Some(d) = v.get("data") else { continue };
+        let Some(path) = d.get("path").and_then(json_text) else { continue };
+        let Some(line_no) = d.get("line_number").and_then(|x| x.as_u64()) else { continue };
+        let text = d.get("lines").and_then(json_text).unwrap_or_default();
+        hits.push(SearchHit {
+            path: path.clone(),
+            name: basename_of(&path),
+            size: 0,
+            line: Some(line_no as u32),
+            snippet: Some(make_snippet(text.trim_end_matches('\n'))),
+        });
+        if hits.len() >= SEARCH_MAX_HITS {
+            truncated = true;
+            break;
+        }
     }
+    (hits, truncated)
 }
 
-pub async fn search_files_core(
+/// 解析 GNU grep -Z 输出：path\0line:text\n
+fn parse_grep_output(data: &[u8]) -> (Vec<SearchHit>, bool) {
+    let mut hits = Vec::new();
+    let mut truncated = false;
+    let mut i = 0usize;
+    while i < data.len() {
+        let Some(nul_rel) = data[i..].iter().position(|&b| b == 0) else { break };
+        let nul = i + nul_rel;
+        let path_bytes = &data[i..nul];
+        if path_bytes.is_empty() {
+            i = nul + 1;
+            continue;
+        }
+        let path = String::from_utf8_lossy(path_bytes).into_owned();
+        let text_start_off = nul + 1;
+        let Some(colon_rel) = data[text_start_off..].iter().position(|&b| b == b':') else { break };
+        let colon = text_start_off + colon_rel;
+        let line_str = String::from_utf8_lossy(&data[text_start_off..colon]).trim().to_string();
+        let Ok(line) = line_str.parse::<u32>() else { break };
+        let content_start = colon + 1;
+        let (content, next) = match data[content_start..].iter().position(|&b| b == b'\n') {
+            Some(nl_rel) => (&data[content_start..content_start + nl_rel], content_start + nl_rel + 1),
+            None => (&data[content_start..], data.len()),
+        };
+        hits.push(SearchHit {
+            path: path.clone(),
+            name: basename_of(&path),
+            size: 0,
+            line: Some(line),
+            snippet: Some(make_snippet(&String::from_utf8_lossy(content))),
+        });
+        if hits.len() >= SEARCH_MAX_HITS {
+            truncated = true;
+            break;
+        }
+        i = next;
+    }
+    (hits, truncated)
+}
+
+/// 远端 find/fd 按文件名搜索。find/fd 缺失时返回安装提示，不再本地遍历。
+pub async fn search_files_exec<H>(
     sftp: &SftpSession,
+    handle: &russh::client::Handle<H>,
     root: &str,
     query: &str,
     case_sensitive: bool,
     whole_match: bool,
     recursive: bool,
     cancel: &AtomicBool,
-    progress: &mut (dyn FnMut(u64, u64, u64) + Send),
-) -> Result<SearchOutcome, String> {
-    let needle = if case_sensitive {
-        query.trim().to_string()
-    } else {
-        query.trim().to_lowercase()
-    };
-    if needle.is_empty() {
+) -> Result<SearchOutcome, String>
+where
+    H: russh::client::Handler + Send + Sync,
+{
+    let q = query.trim();
+    if q.is_empty() {
         return Err("搜索内容不能为空".to_string());
+    }
+    if q.contains('\0') {
+        return Err("搜索内容包含非法字符".to_string());
     }
     let root = sftp
         .canonicalize(root)
@@ -1233,86 +1394,86 @@ pub async fn search_files_core(
     if !meta.is_dir() {
         return Err("搜索路径必须是目录".to_string());
     }
-    let mut stack = vec![(root, 0usize)];
+    let depth = if recursive { SEARCH_MAX_DEPTH } else { 1 };
+    let fd_case = if case_sensitive { "--case-sensitive" } else { "--ignore-case" };
+    let fd_pattern = if whole_match {
+        format!("^{}$", regex_escape(q))
+    } else {
+        regex_escape(q)
+    };
+    let fd_args = format!(
+        "--type f --color=never --absolute-path --print0 --hidden --no-ignore --max-depth {} {} -- {} {}",
+        depth,
+        fd_case,
+        shell_quote(&fd_pattern),
+        shell_quote(&root)
+    );
+    let glob = if whole_match {
+        glob_escape(q)
+    } else {
+        format!("*{}*", glob_escape(q))
+    };
+    let name_flag = if case_sensitive { "-name" } else { "-iname" };
+    let find_args = format!(
+        "{} -maxdepth {} -type f {} {} -print0",
+        shell_quote(&root),
+        depth,
+        name_flag,
+        shell_quote(&glob)
+    );
+    let script = format!(
+        "fd_bin=''; if command -v fd >/dev/null 2>&1; then fd_bin=fd; elif command -v fdfind >/dev/null 2>&1; then fd_bin=fdfind; fi; find_bin=''; if command -v gfind >/dev/null 2>&1; then find_bin=gfind; elif command -v find >/dev/null 2>&1; then find_bin=find; fi; if [ -n \"$fd_bin\" ]; then \"$fd_bin\" {fd_args}; elif [ -n \"$find_bin\" ]; then \"$find_bin\" {find_args}; else printf '%s\\n' '__LTERM_MISSING_FILENAME_TOOLS__' >&2; exit 127; fi"
+    );
+    let out = exec_capture(handle, &script, cancel).await?;
+    if out.stderr.contains("__LTERM_MISSING_FILENAME_TOOLS__") {
+        return Err(filename_tools_hint());
+    }
+    if out.code != 0 && out.stdout.is_empty() && !out.cancelled {
+        let detail = if out.stderr.trim().is_empty() {
+            format!("退出码 {}", out.code)
+        } else {
+            out.stderr.trim().to_string()
+        };
+        return Err(format!("远端搜索失败（需要 POSIX shell 和 fd/find）：{detail}"));
+    }
+
+    let mut parts: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
+    if out.truncated && out.stdout.last() != Some(&0) {
+        parts.pop();
+    }
     let mut hits = Vec::new();
-    let mut truncated = false;
-    let mut cancelled = false;
-    let mut scanned = 0u64;
-    let mut skipped = 0u64;
-    let mut files = 0u64;
-    let mut since_progress = 0u32;
-    'walk: while let Some((dir, depth)) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
-            break;
+    let mut truncated = out.truncated;
+    for part in parts {
+        if part.is_empty() {
+            continue;
         }
-        if scanned >= SEARCH_MAX_ENTRIES {
+        let path = String::from_utf8_lossy(part).into_owned();
+        hits.push(SearchHit {
+            path: path.clone(),
+            name: basename_of(&path),
+            size: 0,
+            line: None,
+            snippet: None,
+        });
+        if hits.len() >= SEARCH_MAX_HITS {
             truncated = true;
             break;
         }
-        // 直接用 read_dir：不再对每个子目录 canonicalize、也不 stat 软链接，少几十次往返
-        let mut rd = match sftp.read_dir(&dir).await {
-            Ok(v) => v,
-            Err(_) => {
-                skipped += 1;
-                continue;
-            }
-        };
-        while let Some(e) = rd.next() {
-            scanned += 1;
-            let emeta = e.metadata();
-            if emeta.is_symlink() {
-                continue; // 不追软链接，防环且省 stat
-            }
-            let name = e.file_name();
-            let path = e.path();
-            if emeta.is_dir() {
-                if recursive {
-                    if depth < SEARCH_MAX_DEPTH {
-                        stack.push((path, depth + 1));
-                    } else {
-                        truncated = true;
-                    }
-                }
-                continue;
-            }
-            files += 1;
-            let name_cmp = if case_sensitive { name.clone() } else { name.to_lowercase() };
-            let matched = if whole_match { name_cmp == needle } else { name_cmp.contains(&needle) };
-            if matched {
-                hits.push(SearchHit {
-                    path,
-                    name,
-                    size: emeta.size.unwrap_or(0),
-                    line: None,
-                    snippet: None,
-                });
-                if hits.len() >= SEARCH_MAX_HITS {
-                    truncated = true;
-                    break 'walk;
-                }
-            }
-            since_progress += 1;
-            if since_progress >= 100 {
-                since_progress = 0;
-                progress(scanned, files, hits.len() as u64);
-                if cancel.load(Ordering::Relaxed) {
-                    cancelled = true;
-                    break 'walk;
-                }
-            }
-            if scanned >= SEARCH_MAX_ENTRIES {
-                truncated = true;
-                break 'walk;
-            }
-        }
     }
     hits.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(SearchOutcome { hits, truncated, cancelled, scanned, skipped })
+    Ok(SearchOutcome {
+        hits,
+        truncated,
+        cancelled: out.cancelled,
+        scanned: 0,
+        skipped: 0,
+    })
 }
 
-pub async fn search_text_core(
+/// 远端 rg/grep 搜索文本内容。rg 优先；没有 rg 时 grep 仅支持 UTF-8。
+pub async fn search_text_exec<H>(
     sftp: &SftpSession,
+    handle: &russh::client::Handle<H>,
     root: &str,
     query: &str,
     filter: &str,
@@ -1322,19 +1483,19 @@ pub async fn search_text_core(
     encoding: &str,
     recursive: bool,
     cancel: &AtomicBool,
-    progress: &mut (dyn FnMut(u64, u64, u64) + Send),
-) -> Result<SearchOutcome, String> {
-    let needle = if case_sensitive {
-        query.trim().to_string()
-    } else {
-        query.trim().to_lowercase()
-    };
-    if needle.is_empty() {
+) -> Result<SearchOutcome, String>
+where
+    H: russh::client::Handler + Send + Sync,
+{
+    let q = query.trim();
+    if q.is_empty() {
         return Err("搜索内容不能为空".to_string());
     }
-    let enc = encoding_rs::Encoding::for_label(encoding.as_bytes())
+    if q.contains('\0') {
+        return Err("搜索内容包含非法字符".to_string());
+    }
+    encoding_rs::Encoding::for_label(encoding.as_bytes())
         .ok_or_else(|| format!("不支持的编码: {encoding}"))?;
-    let pats = parse_filter_patterns(filter);
     let root = sftp
         .canonicalize(root)
         .await
@@ -1346,118 +1507,117 @@ pub async fn search_text_core(
     if !meta.is_dir() {
         return Err("搜索路径必须是目录".to_string());
     }
-    let mut stack = vec![(root, 0usize)];
-    let mut hits = Vec::new();
-    let mut truncated = false;
-    let mut cancelled = false;
-    let mut scanned = 0u64;
-    let mut skipped = 0u64;
-    let mut files_read = 0u64;
-    'walk: while let Some((dir, depth)) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
-            break;
-        }
-        if scanned >= SEARCH_MAX_ENTRIES {
-            truncated = true;
-            break;
-        }
-        let mut rd = match sftp.read_dir(&dir).await {
-            Ok(v) => v,
-            Err(_) => {
-                skipped += 1;
-                continue;
-            }
-        };
-        while let Some(e) = rd.next() {
-            scanned += 1;
-            let emeta = e.metadata();
-            if emeta.is_symlink() {
-                continue;
-            }
-            let name = e.file_name();
-            let path = e.path();
-            if emeta.is_dir() {
-                if recursive {
-                    if depth < SEARCH_MAX_DEPTH {
-                        stack.push((path, depth + 1));
-                    } else {
-                        truncated = true;
-                    }
-                }
-                continue;
-            }
-            if !name_matches_filter(&name, &pats) {
-                continue;
-            }
-            let size = emeta.size.unwrap_or(0);
-            if size > SEARCH_MAX_FILE_BYTES {
-                truncated = true; // 只搜前 1 MiB，结果可能不完整
-            }
-            if files_read >= SEARCH_MAX_FILES {
-                truncated = true;
-                break 'walk;
-            }
-            if cancel.load(Ordering::Relaxed) {
-                cancelled = true;
-                break 'walk;
-            }
-            files_read += 1;
-            let mut rf = match sftp.open(&path).await {
-                Ok(f) => f,
-                Err(_) => {
-                    skipped += 1;
-                    continue;
-                }
-            };
-            let mut data = Vec::new();
-            let read_res = {
-                let mut limited = (&mut rf).take(SEARCH_MAX_FILE_BYTES + 1);
-                limited.read_to_end(&mut data).await
-            };
-            let _ = rf.close().await;
-            if read_res.is_err() {
-                skipped += 1;
-                continue;
-            }
-            if data.len() as u64 > SEARCH_MAX_FILE_BYTES {
-                data.truncate(SEARCH_MAX_FILE_BYTES as usize);
-            }
-            if !include_binary && looks_binary(&data) {
-                progress(scanned, files_read, hits.len() as u64);
-                continue;
-            }
-            let (text, _, _) = enc.decode(&data);
-            let (matches, per_file_truncated) = find_lines(text.as_ref(), &needle, case_sensitive, whole_match);
-            if per_file_truncated {
-                truncated = true;
-            }
-            for (line, snippet) in matches {
-                hits.push(SearchHit {
-                    path: path.clone(),
-                    name: name.clone(),
-                    size,
-                    line: Some(line),
-                    snippet: Some(snippet),
-                });
-                if hits.len() >= SEARCH_MAX_HITS {
-                    truncated = true;
-                    break 'walk;
-                }
-            }
-            progress(scanned, files_read, hits.len() as u64);
-            if cancel.load(Ordering::Relaxed) {
-                cancelled = true;
-                break 'walk;
-            }
-            if scanned >= SEARCH_MAX_ENTRIES {
-                truncated = true;
-                break 'walk;
-            }
-        }
+    let depth = if recursive { SEARCH_MAX_DEPTH } else { 1 };
+    let pats = parse_filter_patterns(filter);
+    let mut globs = String::new();
+    for p in &pats {
+        globs.push_str(" --iglob ");
+        globs.push_str(&shell_quote(p));
     }
-    hits.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(SearchOutcome { hits, truncated, cancelled, scanned, skipped })
+    let case_flag = if case_sensitive { "--case-sensitive" } else { "--ignore-case" };
+    let (rg_pattern, rg_whole) = if whole_match {
+        (regex_escape(q), "--word-regexp")
+    } else {
+        (q.to_string(), "--fixed-strings")
+    };
+    let text_flag = if include_binary { "--text" } else { "" };
+    let rg_cmd = format!(
+        "printf '%s\\n' __LTERM_RG__; rg --json --no-config --color=never --hidden --no-ignore --max-depth {} --max-count {} {} {} {} --encoding {} {} -- {} {}",
+        depth,
+        SEARCH_MAX_MATCHES_PER_FILE,
+        rg_whole,
+        case_flag,
+        text_flag,
+        shell_quote(encoding),
+        globs,
+        shell_quote(&rg_pattern),
+        shell_quote(&root)
+    );
+
+    let utf8 = encoding.eq_ignore_ascii_case("utf-8") || encoding.eq_ignore_ascii_case("utf8");
+    let grep_cmd = if utf8 {
+        let rec = if recursive { "-r" } else { "-d skip" };
+        let bin = if include_binary { "-a" } else { "-I" };
+        let whole = if whole_match { "-w" } else { "" };
+        let case = if case_sensitive { "" } else { "-i" };
+        let mut includes = String::new();
+        for p in &pats {
+            includes.push_str(" --include=");
+            includes.push_str(&shell_quote(p));
+        }
+        format!(
+            "printf '%s\\n' __LTERM_GREP__; grep {} -HnZ -F {} {} {} --max-count={} {} -- {} {}",
+            rec,
+            bin,
+            case,
+            whole,
+            SEARCH_MAX_MATCHES_PER_FILE,
+            includes,
+            shell_quote(q),
+            shell_quote(&root)
+        )
+    } else {
+        String::new()
+    };
+    let script = if utf8 {
+        format!(
+            "if command -v rg >/dev/null 2>&1; then {rg_cmd}; elif command -v grep >/dev/null 2>&1; then {grep_cmd}; else printf '%s\\n' '__LTERM_MISSING_CONTENT_TOOLS__' >&2; exit 127; fi"
+        )
+    } else {
+        format!(
+            "if command -v rg >/dev/null 2>&1; then {rg_cmd}; else printf '%s\\n' '__LTERM_NEED_RG__' >&2; exit 3; fi"
+        )
+    };
+    let out = exec_capture(handle, &script, cancel).await?;
+    if out.stderr.contains("__LTERM_MISSING_CONTENT_TOOLS__") {
+        return Err(content_tools_hint());
+    }
+    if out.stderr.contains("__LTERM_NEED_RG__") {
+        return Err(need_rg_hint(encoding));
+    }
+
+    let (backend, payload) = if let Some(rest) = out.stdout.strip_prefix(b"__LTERM_RG__\n") {
+        ("rg", rest)
+    } else if let Some(rest) = out.stdout.strip_prefix(b"__LTERM_GREP__\n") {
+        ("grep", rest)
+    } else {
+        ("", &out.stdout[..])
+    };
+    if backend.is_empty() {
+        if out.code != 0 && !out.cancelled {
+            let detail = if out.stderr.trim().is_empty() {
+                format!("退出码 {}", out.code)
+            } else {
+                out.stderr.trim().to_string()
+            };
+            return Err(format!("远端搜索失败（需要 POSIX shell 和 rg/grep）：{detail}"));
+        }
+        return Ok(SearchOutcome {
+            hits: Vec::new(),
+            truncated: out.truncated,
+            cancelled: out.cancelled,
+            scanned: 0,
+            skipped: 0,
+        });
+    }
+
+    let (mut hits, parser_truncated) = if backend == "rg" {
+        parse_rg_output(payload)
+    } else {
+        parse_grep_output(payload)
+    };
+    let truncated = out.truncated || parser_truncated;
+    if hits.is_empty() && out.code == 2 && !out.cancelled && !out.stderr.trim().is_empty() {
+        return Err(out.stderr.trim().to_string());
+    }
+    hits.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
+    Ok(SearchOutcome {
+        hits,
+        truncated,
+        cancelled: out.cancelled,
+        scanned: 0,
+        skipped: 0,
+    })
 }
 
 // ---------- Tauri 命令 ----------
@@ -1730,6 +1890,18 @@ pub async fn sftp_preview_save(
 }
 
 #[tauri::command]
+pub async fn sftp_stat(
+    registry: State<'_, Mutex<SftpRegistry>>,
+    sid: String,
+    path: String,
+) -> Result<PathInfo, String> {
+    let tx = job_tx(&registry, &sid)?;
+    let (r, rx) = oneshot::channel();
+    tx.send(SftpJob::Stat { path, reply: r }).map_err(|_| "SFTP worker 已退出".to_string())?;
+    rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
+}
+
+#[tauri::command]
 pub async fn sftp_search_files(
     registry: State<'_, Mutex<SftpRegistry>>,
     sid: String,
@@ -1749,7 +1921,6 @@ pub async fn sftp_search_files(
     };
     let (r, rx) = oneshot::channel();
     if tx.send(SftpJob::SearchFiles {
-        search_id: search_id.clone(),
         root,
         query,
         case_sensitive,
@@ -1789,7 +1960,6 @@ pub async fn sftp_search_text(
     };
     let (r, rx) = oneshot::channel();
     if tx.send(SftpJob::SearchText {
-        search_id: search_id.clone(),
         root,
         query,
         filter,
@@ -2411,7 +2581,7 @@ pub fn open_with_editor(
 
 #[cfg(test)]
 mod tests {
-    use super::{bom_encoding, encode_text, ext_lower, find_lines, glob_match, image_mime, local_list, local_mkdir, looks_binary, name_matches_filter, parse_filter_patterns, trim_incomplete_utf8};
+    use super::{bom_encoding, encode_text, ext_lower, glob_escape, image_mime, local_list, local_mkdir, looks_binary, make_snippet, parse_filter_patterns, parse_grep_output, parse_rg_output, regex_escape, shell_quote, trim_incomplete_utf8};
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -2486,34 +2656,29 @@ mod tests {
     }
 
     #[test]
-    fn search_helpers_match_glob_and_find_line() {
-        assert!(glob_match("a.txt", "*.txt"));
-        assert!(glob_match("a.txt", "*"));
-        assert!(glob_match("a.txt", "a.*"));
-        assert!(!glob_match("a.java", "*.txt"));
-        assert!(glob_match("notes.md", "*notes*"));
-        assert!(glob_match("a1b", "a?b"));
+    fn search_helpers_quote_and_parse() {
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(glob_escape("a*b?[c]"), "a\\*b\\?\\[c\\]");
+        assert_eq!(regex_escape("a.b*"), "a\\.b\\*");
+        assert_eq!(parse_filter_patterns(" *.TXT, *.java ,,"), vec!["*.txt".to_string(), "*.java".to_string()]);
+        assert_eq!(make_snippet("  a\tb  "), "a\tb");
 
-        let pats = parse_filter_patterns(" *.TXT, *.java ,,");
-        assert_eq!(pats, vec!["*.txt".to_string(), "*.java".to_string()]);
-        assert!(name_matches_filter("A.txt", &pats));
-        assert!(name_matches_filter("Main.JAVA", &pats));
-        assert!(!name_matches_filter("a.bin", &pats));
-        assert!(name_matches_filter("anything.bin", &parse_filter_patterns("")));
+        let (hits, truncated) = parse_grep_output(b"/h/a.txt\x002:needle line\n/h/b.txt\x001:needle\n");
+        assert!(!truncated);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path, "/h/a.txt");
+        assert_eq!(hits[0].line, Some(2));
+        assert_eq!(hits[0].snippet.as_deref(), Some("needle line"));
+        assert_eq!(hits[1].path, "/h/b.txt");
+        assert_eq!(hits[1].line, Some(1));
 
-        assert_eq!(find_lines("a\nError: x\r\nb", "error", false, false).0.len(), 1);
-        assert_eq!(find_lines("a\nError: x\r\nb", "error", false, false).0[0].0, 2);
-        assert_eq!(find_lines("a\nb", "zzz", false, false).0.len(), 0);
-        assert_eq!(find_lines("needle\nneedle\n", "needle", false, false).0.len(), 2);
-        assert_eq!(find_lines("NEEDLE", "needle", true, false).0.len(), 0);
-        assert_eq!(find_lines("NEEDLE", "needle", false, false).0.len(), 1);
-        assert_eq!(find_lines("x needle y", "needle", false, true).0.len(), 1);
-        assert_eq!(find_lines("xneedle", "needle", false, true).0.len(), 0);
-        let long = "x".repeat(300) + "needle";
-        let (hits, _) = find_lines(&long, "needle", false, false);
-        let snippet = &hits[0].1;
-        assert!(snippet.ends_with('…'));
-        assert!(snippet.chars().count() <= 201);
+        let rg = br#"{"type":"match","data":{"path":{"text":"/h/x.rs"},"line_number":3,"lines":{"text":"let x = 1;\n"}}}"#;
+        let (hits, _) = parse_rg_output(rg);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "/h/x.rs");
+        assert_eq!(hits[0].line, Some(3));
+        assert_eq!(hits[0].snippet.as_deref(), Some("let x = 1;"));
     }
 
     #[test]
