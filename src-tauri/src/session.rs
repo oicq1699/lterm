@@ -4,10 +4,12 @@ use russh::keys::PublicKeyOrCertificate;
 use russh::{ChannelMsg, Disconnect};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::{mpsc, oneshot};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::hostkeys::{fingerprint, HostKeys, KeyStatus};
 use crate::secrets::SecretStore;
@@ -229,7 +231,7 @@ pub async fn connect(
         // 远端 shell 正常退出时 OpenSSH 的顺序是 Data → EOF → exit-status → Close（见 RFC 4254；EOF 只是半关通知）。
         // 所以 EOF 不能提前跳出，否则后面的 ExitStatus 读不到，exit 就不会自动关标签。掉线等异常仍保留标签。
         let mut normal_exit = false;
-        let mut forwards: HashMap<u16, (oneshot::Sender<()>, ForwardInfo)> = HashMap::new();
+        let mut forwards: HashMap<u16, (watch::Sender<bool>, ForwardInfo)> = HashMap::new();
         loop {
             tokio::select! {
                 biased;
@@ -243,40 +245,59 @@ pub async fn connect(
                     Some(SessionCmd::ForwardAdd { local, host, port, reply }) => {
                         match tokio::net::TcpListener::bind(("127.0.0.1", local)).await {
                             Err(e) => { let _ = reply.send(Err(format!("监听 127.0.0.1:{local} 失败: {e}"))); }
-                            Ok(listener) => {
+                            Ok(v4) => {
+                                // 浏览器访问 localhost 时常先走 ::1；尽量和 VS Code/OpenSSH 一样同时监听双栈
+                                let v6 = tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, local)).await.ok();
                                 let info = ForwardInfo { local, host: host.clone(), port };
-                                let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-                                let pump_h = handle.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    let _ = reply.send(Ok(()));
-                                    loop {
-                                        tokio::select! {
-                                            _ = &mut stop_rx => break,
-                                            inc = listener.accept() => {
-                                                let Ok((tcp, _peer)) = inc else { continue };
-                                                let h = pump_h.clone();
-                                                let host = host.clone();
-                                                tokio::spawn(async move {
-                                                    if let Ok(ch) = h.channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0).await {
-                                                        let (mut sr, mut sw) = tokio::io::split(ch.into_stream());
-                                                        let (mut tr, mut tw) = tcp.into_split();
-                                                        let _ = tokio::join!(
-                                                            tokio::io::copy(&mut tr, &mut sw),
-                                                            tokio::io::copy(&mut sr, &mut tw)
-                                                        );
-                                                    }
-                                                });
+                                let (stop_tx, stop_rx) = watch::channel(false);
+                                let _ = reply.send(Ok(()));
+                                let mut listeners = vec![v4];
+                                if let Some(v6) = v6 {
+                                    listeners.push(v6);
+                                }
+                                for listener in listeners {
+                                    let mut stop_rx = stop_rx.clone();
+                                    let pump_h = handle.clone();
+                                    let host = host.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        loop {
+                                            tokio::select! {
+                                                changed = stop_rx.changed() => {
+                                                    let _ = changed;
+                                                    break;
+                                                }
+                                                inc = listener.accept() => {
+                                                    let Ok((tcp, _peer)) = inc else { continue };
+                                                    let h = pump_h.clone();
+                                                    let host = host.clone();
+                                                    tokio::spawn(async move {
+                                                        if let Ok(ch) = h.channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0).await {
+                                                            let (mut sr, mut sw) = tokio::io::split(ch.into_stream());
+                                                            let (mut tr, mut tw) = tcp.into_split();
+                                                            // 半关闭必须双向传播：否则 HTTP/1.0、SSE、close 结束的响应会让浏览器一直等
+                                                            let c2s = async move {
+                                                                let _ = tokio::io::copy(&mut tr, &mut sw).await;
+                                                                let _ = sw.shutdown().await;
+                                                            };
+                                                            let s2c = async move {
+                                                                let _ = tokio::io::copy(&mut sr, &mut tw).await;
+                                                                let _ = tw.shutdown().await;
+                                                            };
+                                                            tokio::join!(c2s, s2c);
+                                                        }
+                                                    });
+                                                }
                                             }
                                         }
-                                    }
-                                });
+                                    });
+                                }
                                 forwards.insert(local, (stop_tx, info));
                             }
                         }
                     }
                     Some(SessionCmd::ForwardDel { local, reply }) => {
                         match forwards.remove(&local) {
-                            Some((stop, _)) => { let _ = stop.send(()); let _ = reply.send(Ok(())); }
+                            Some((stop, _)) => { let _ = stop.send(true); let _ = reply.send(Ok(())); }
                             None => { let _ = reply.send(Err("转发不存在".to_string())); }
                         }
                     }
@@ -312,7 +333,7 @@ pub async fn connect(
             let _ = app.emit("pty-output", &payload);
         }
         for (_, (stop, _)) in forwards.drain() {
-            let _ = stop.send(());
+            let _ = stop.send(true);
         }
         let _ = handle
             .disconnect(Disconnect::ByApplication, "lterm", "en")
