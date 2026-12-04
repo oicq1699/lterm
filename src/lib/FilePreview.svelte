@@ -4,11 +4,11 @@
   import { languageDescFor } from './cmLanguage';
 
   type Props = {
-    sid: string; path: string; name: string; nonce?: number; line?: number;
+    sid: string; path: string; name: string; nonce?: number; line?: number; active?: boolean;
     onSaved?: (path: string) => void;
     onEditingChange?: (editing: boolean) => void;
   };
-  let { sid, path, name, nonce = 0, line, onSaved, onEditingChange }: Props = $props();
+  let { sid, path, name, nonce = 0, line, active = false, onSaved, onEditingChange }: Props = $props();
 
   type Payload = {
     kind: 'text' | 'image' | 'binary' | 'too_large';
@@ -350,14 +350,14 @@
             <button onclick={() => (saveError = '')} aria-label="关闭提示">✕</button>
           </div>
         {/if}
-        <div class="cmwrap"><CodeEditor value={draft} {path} onChange={(v) => (draft = v)} /></div>
+        <div class="cmwrap"><CodeEditor value={draft} {path} {active} onChange={(v) => (draft = v)} /></div>
       {:else if payload.truncated}
         <div class="banner">文件较大，仅显示前 1 MiB（共 {fmtSize(payload.size)}）</div>
         <pre class="plaincode">{text}</pre>
       {:else if text.length === 0}
         <div class="msg">空文件</div>
       {:else}
-        <div class="cmwrap"><CodeEditor value={text} {path} readOnly {line} /></div>
+        <div class="cmwrap"><CodeEditor value={text} {path} readOnly {active} {line} /></div>
       {/if}
     {/if}
   </div>

@@ -547,7 +547,7 @@
       {#if fileTabs.length}
         {#each fileTabs as t (t.id)}
           <div class="fpane" class:active={t.id === activeTabId}>
-            <FilePreview {sid} path={t.path} name={t.name} line={t.line}
+            <FilePreview {sid} path={t.path} name={t.name} line={t.line} active={t.id === activeTabId}
                          onSaved={(p) => void refreshParentDir(p)}
                          onEditingChange={(v) => { if (v) editingTabs.add(t.id); else editingTabs.delete(t.id); }} />
           </div>

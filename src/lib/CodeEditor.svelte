@@ -4,11 +4,12 @@
   import { EditorView, keymap } from '@codemirror/view';
   import { Compartment, EditorState } from '@codemirror/state';
   import { indentWithTab } from '@codemirror/commands';
+  import { openSearchPanel } from '@codemirror/search';
   import { oneDark } from '@codemirror/theme-one-dark';
   import { languageDescFor } from './cmLanguage';
 
-  type Props = { value: string; path: string; readOnly?: boolean; onChange?: (v: string) => void; line?: number };
-  let { value, path, readOnly = false, onChange, line }: Props = $props();
+  type Props = { value: string; path: string; readOnly?: boolean; active?: boolean; onChange?: (v: string) => void; line?: number };
+  let { value, path, readOnly = false, active = false, onChange, line }: Props = $props();
 
   let host: HTMLDivElement | undefined = $state();
   let ready = $state(false);
@@ -16,7 +17,18 @@
   let destroyed = false;
   const langComp = new Compartment();
 
+  // Ctrl+F 在当前活动标签的预览/编辑器里统一打开 CodeMirror 的文件内搜索
+  function onSearchKey(e: KeyboardEvent) {
+    if (!active || !view) return;
+    if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+    if (e.key.toLowerCase() !== 'f') return;
+    if (document.querySelector('.searchdlg')) return; // 远端搜索弹窗打开时不抢 Ctrl+F
+    e.preventDefault();
+    openSearchPanel(view);
+  }
+
   onMount(() => {
+    window.addEventListener('keydown', onSearchKey, true);
     view = new EditorView({
       parent: host!,
       doc: value,
@@ -40,6 +52,15 @@
           '.cm-gutters': { backgroundColor: '#1a1a1a', color: '#666', borderRight: '1px solid #2a2a2a' },
           '.cm-activeLine': { backgroundColor: '#1f1f1f' },
           '.cm-activeLineGutter': { backgroundColor: '#1f1f1f' },
+          '.cm-panels': { backgroundColor: '#1a1a1a', color: '#ddd', fontFamily: 'system-ui, sans-serif' },
+          '.cm-panels.cm-panels-top': { borderBottom: '1px solid #333' },
+          '.cm-panels.cm-panels-bottom': { borderTop: '1px solid #333' },
+          '.cm-search': { fontSize: '13px' },
+          '.cm-search input': { fontSize: '13px', padding: '3px 6px', background: '#262626', color: '#eee', border: '1px solid #444', borderRadius: '4px' },
+          '.cm-search button': { fontSize: '12.5px', padding: '3px 8px', background: '#2a2a2a', color: '#ccc', border: '1px solid #444', borderRadius: '4px', backgroundImage: 'none' },
+          '.cm-search label': { fontSize: '12.5px', color: '#aaa' },
+          '.cm-searchMatch': { backgroundColor: '#3d5a3d' },
+          '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: '#5a4a1f' },
         }, { dark: true }),
       ],
     });
@@ -79,6 +100,7 @@
 
   onDestroy(() => {
     destroyed = true;
+    window.removeEventListener('keydown', onSearchKey, true);
     view?.destroy();
     view = undefined;
   });
