@@ -7,8 +7,9 @@
     sid: string; path: string; name: string; nonce?: number; line?: number; active?: boolean;
     onSaved?: (path: string) => void;
     onEditingChange?: (editing: boolean) => void;
+    onGit?: () => void;
   };
-  let { sid, path, name, nonce = 0, line, active = false, onSaved, onEditingChange }: Props = $props();
+  let { sid, path, name, nonce = 0, line, active = false, onSaved, onEditingChange, onGit }: Props = $props();
 
   type Payload = {
     kind: 'text' | 'image' | 'binary' | 'too_large';
@@ -312,6 +313,9 @@
           <button onclick={() => (zoom = zoom === 'fit' ? 'actual' : 'fit')}>
             {zoom === 'fit' ? '原始尺寸' : '适应窗口'}
           </button>
+        {/if}
+        {#if onGit}
+          <button onclick={onGit} title="查看该文件的 Git 提交记录与版本比较">Git 记录</button>
         {/if}
         <button onclick={() => void copyPath()}>{copied ? '已复制' : '复制路径'}</button>
         <button onclick={() => void load(path)} title="按当前编码重新读取">⟳</button>

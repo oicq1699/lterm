@@ -6,7 +6,7 @@
 </script>
 
 {#if boot}
-  <RemoteFileBrowser sid={boot.sid} />
+  <RemoteFileBrowser sid={boot.sid} profileId={boot.profileId} />
 {:else}
   <div class="bad">缺少窗口参数</div>
 {/if}

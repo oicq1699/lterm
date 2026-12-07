@@ -24,6 +24,8 @@ pub struct DirPair {
     pub remote_hist: Vec<String>,
     /// 最近成功添加过的端口转发，最新在前
     pub fwds: Vec<FwdRecord>,
+    /// 文件浏览窗口设置的工作目录（Git 功能以此为仓库范围）
+    pub workdir: Option<String>,
 }
 
 pub struct DirState {
@@ -62,6 +64,17 @@ impl DirState {
         if remote.is_some() {
             e.remote = remote;
         }
+        self.persist()
+    }
+
+    pub fn workdir(&self, profile_id: &str) -> Option<String> {
+        self.dirs.get(profile_id).and_then(|e| e.workdir.clone())
+    }
+
+    /// None 表示清除
+    pub fn set_workdir(&mut self, profile_id: &str, workdir: Option<String>) -> Result<(), String> {
+        let e = self.dirs.entry(profile_id.to_string()).or_default();
+        e.workdir = workdir.filter(|p| !p.is_empty());
         self.persist()
     }
 
@@ -113,6 +126,20 @@ pub fn set_dir_state(
 }
 
 /// 一次成功传输之后记下两侧所在目录；只有真的传过东西才算历史
+#[tauri::command]
+pub fn get_workdir(store: State<'_, Mutex<DirState>>, profile_id: String) -> Option<String> {
+    store.lock().ok().and_then(|st| st.workdir(&profile_id))
+}
+
+#[tauri::command]
+pub fn set_workdir(
+    store: State<'_, Mutex<DirState>>,
+    profile_id: String,
+    path: Option<String>,
+) -> Result<(), String> {
+    store.lock().map_err(|e| e.to_string())?.set_workdir(&profile_id, path)
+}
+
 #[tauri::command]
 pub fn note_transfer_dirs(
     store: State<'_, Mutex<DirState>>,

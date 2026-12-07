@@ -61,6 +61,42 @@ pub struct PathInfo {
 }
 
 #[derive(Clone, Serialize)]
+pub struct GitRepoInfo {
+    pub is_repo: bool,
+    /// `git rev-parse --show-toplevel` 的结果；不是仓库时为空
+    pub root: String,
+    /// 当前分支名；分离头指针时为短 hash
+    pub branch: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct GitCommit {
+    pub hash: String,
+    pub short: String,
+    pub author: String,
+    pub email: String,
+    /// unix 秒
+    pub time: u64,
+    pub subject: String,
+    /// 提交完整信息（含正文）
+    pub message: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct GitFileChange {
+    /// A/M/D/R/C/T 等 `--name-status` 状态
+    pub status: String,
+    pub path: String,
+    pub old_path: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct GitDiff {
+    pub text: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Serialize)]
 pub struct SearchHit {
     pub path: String,
     pub name: String,
@@ -290,6 +326,36 @@ pub enum SftpJob {
         cancel: Arc<AtomicBool>,
         reply: oneshot::Sender<Result<SearchOutcome, String>>,
     },
+    GitInfo {
+        dir: String,
+        reply: oneshot::Sender<Result<GitRepoInfo, String>>,
+    },
+    GitLog {
+        root: String,
+        path: Option<String>,
+        follow: bool,
+        limit: u32,
+        skip: u32,
+        reply: oneshot::Sender<Result<Vec<GitCommit>, String>>,
+    },
+    GitFiles {
+        root: String,
+        rev: String,
+        reply: oneshot::Sender<Result<Vec<GitFileChange>, String>>,
+    },
+    GitDiff {
+        root: String,
+        from: String,
+        to: Option<String>,
+        path: Option<String>,
+        reply: oneshot::Sender<Result<GitDiff, String>>,
+    },
+    GitCommitDiff {
+        root: String,
+        rev: String,
+        path: String,
+        reply: oneshot::Sender<Result<GitDiff, String>>,
+    },
 }
 
 #[derive(Default)]
@@ -464,6 +530,36 @@ pub fn spawn_worker(
                     if let Some(tx) = transfers.remove(&transfer_id) {
                         let _ = tx.send(());
                     }
+                }
+                SftpJob::GitInfo { dir, reply } => {
+                    let handle = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = reply.send(git_info_exec(&handle, &dir).await);
+                    });
+                }
+                SftpJob::GitLog { root, path, follow, limit, skip, reply } => {
+                    let handle = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = reply.send(git_log_exec(&handle, &root, path.as_deref(), follow, limit, skip).await);
+                    });
+                }
+                SftpJob::GitFiles { root, rev, reply } => {
+                    let handle = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = reply.send(git_files_exec(&handle, &root, &rev).await);
+                    });
+                }
+                SftpJob::GitDiff { root, from, to, path, reply } => {
+                    let handle = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = reply.send(git_diff_exec(&handle, &root, &from, to.as_deref(), path.as_deref()).await);
+                    });
+                }
+                SftpJob::GitCommitDiff { root, rev, path, reply } => {
+                    let handle = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = reply.send(git_commit_diff_exec(&handle, &root, &rev, &path).await);
+                    });
                 }
             }
         }
@@ -1620,6 +1716,284 @@ where
     })
 }
 
+// ---------- Git（在远端仓库执行） ----------
+
+fn git_missing_hint() -> String {
+    concat!(
+        "远端未找到 git，无法查看提交记录。\n",
+        "请安装后重试：\n",
+        "Debian/Ubuntu: sudo apt install git\n",
+        "CentOS/RHEL: sudo dnf install git\n",
+        "Alpine: sudo apk add git\n",
+        "macOS: brew install git"
+    )
+    .to_string()
+}
+
+fn is_missing_git(out: &ExecResult) -> bool {
+    out.code == 127
+        || out.stderr.contains("git: not found")
+        || out.stderr.contains("git: command not found")
+}
+
+/// 把仓库内的绝对路径转成 git 需要的相对路径
+fn git_rel(root: &str, path: &str) -> Result<String, String> {
+    let root = root.trim_end_matches('/');
+    match path.strip_prefix(root).and_then(|s| s.strip_prefix('/')) {
+        Some(s) if !s.is_empty() => Ok(s.to_string()),
+        _ => Err(format!("路径不在 Git 仓库内: {path}")),
+    }
+}
+
+/// 版本标识只接受 hash；带空白/控制字符或以 - 开头的值一律拒绝，避免当成 git 选项
+fn check_rev(rev: &str) -> Result<(), String> {
+    if rev.is_empty() || rev.starts_with('-') || rev.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("非法的版本标识".to_string());
+    }
+    Ok(())
+}
+
+fn git_cmd(root: &str, args: &str) -> String {
+    format!(
+        "env GIT_PAGER=cat GIT_TERMINAL_PROMPT=0 LC_ALL=C git --no-pager -C {} -c core.quotepath=false {}",
+        shell_quote(root),
+        args
+    )
+}
+
+async fn git_exec<H>(
+    handle: &russh::client::Handle<H>,
+    root: &str,
+    args: &str,
+) -> Result<ExecResult, String>
+where
+    H: russh::client::Handler + Send + Sync,
+{
+    let cancel = AtomicBool::new(false);
+    let out = exec_capture(handle, &git_cmd(root, args), &cancel).await?;
+    if is_missing_git(&out) {
+        return Err(git_missing_hint());
+    }
+    Ok(out)
+}
+
+pub async fn git_info_exec<H>(
+    handle: &russh::client::Handle<H>,
+    dir: &str,
+) -> Result<GitRepoInfo, String>
+where
+    H: russh::client::Handler + Send + Sync,
+{
+    let cancel = AtomicBool::new(false);
+    let cmd = format!(
+        "env LC_ALL=C git --no-pager -C {} rev-parse --show-toplevel",
+        shell_quote(dir)
+    );
+    let out = exec_capture(handle, &cmd, &cancel).await?;
+    if is_missing_git(&out) {
+        return Err(git_missing_hint());
+    }
+    let not_repo = GitRepoInfo { is_repo: false, root: String::new(), branch: String::new() };
+    if out.code != 0 {
+        let msg = out.stderr.trim();
+        // 普通目录与「可疑所有权」等错误要区分：前者只是没开 Git，后者值得提示用户
+        if msg.is_empty() || msg.contains("not a git repository") {
+            return Ok(not_repo);
+        }
+        return Err(format!("检测 Git 仓库失败：{msg}"));
+    }
+    let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if root.is_empty() {
+        return Ok(not_repo);
+    }
+    let b = git_exec(handle, &root, "symbolic-ref --short -q HEAD || rev-parse --short HEAD").await?;
+    let branch = if b.code == 0 { String::from_utf8_lossy(&b.stdout).trim().to_string() } else { String::new() };
+    Ok(GitRepoInfo { is_repo: true, root, branch })
+}
+
+pub async fn git_log_exec<H>(
+    handle: &russh::client::Handle<H>,
+    root: &str,
+    path: Option<&str>,
+    follow: bool,
+    limit: u32,
+    skip: u32,
+) -> Result<Vec<GitCommit>, String>
+where
+    H: russh::client::Handler + Send + Sync,
+{
+    let limit = limit.clamp(1, 300);
+    let mut args = format!(
+        "log --no-color --format=%H%x1f%h%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%B%x1e --max-count={limit}"
+    );
+    if skip > 0 {
+        args.push_str(&format!(" --skip={skip}"));
+    }
+    if let Some(p) = path {
+        let rel = git_rel(root, p)?;
+        if follow {
+            args.push_str(" --follow");
+        }
+        args.push_str(&format!(" -- {}", shell_quote(&rel)));
+    }
+    let out = git_exec(handle, root, &args).await?;
+    if out.code != 0 {
+        let detail = if out.stderr.trim().is_empty() {
+            format!("退出码 {}", out.code)
+        } else {
+            out.stderr.trim().to_string()
+        };
+        return Err(format!("读取 git 日志失败：{detail}"));
+    }
+    Ok(parse_git_log(&out.stdout))
+}
+
+fn parse_git_log(data: &[u8]) -> Vec<GitCommit> {
+    let text = String::from_utf8_lossy(data);
+    let mut out = Vec::new();
+    for rec in text.split('\x1e') {
+        let rec = rec.trim_matches('\n');
+        if rec.is_empty() {
+            continue;
+        }
+        let mut f = rec.splitn(7, '\x1f');
+        let hash = f.next().unwrap_or("").trim();
+        if hash.is_empty() {
+            continue;
+        }
+        let short = f.next().unwrap_or("").trim().to_string();
+        let author = f.next().unwrap_or("").trim().to_string();
+        let email = f.next().unwrap_or("").trim().to_string();
+        let time = f.next().unwrap_or("").trim().parse::<u64>().unwrap_or(0);
+        let subject = f.next().unwrap_or("").trim().to_string();
+        let message = f.next().unwrap_or("").trim_end().to_string();
+        out.push(GitCommit {
+            hash: hash.to_string(),
+            short,
+            author,
+            email,
+            time,
+            subject,
+            message,
+        });
+    }
+    out
+}
+
+pub async fn git_files_exec<H>(
+    handle: &russh::client::Handle<H>,
+    root: &str,
+    rev: &str,
+) -> Result<Vec<GitFileChange>, String>
+where
+    H: russh::client::Handler + Send + Sync,
+{
+    check_rev(rev)?;
+    let args = format!("diff-tree --no-commit-id --name-status -r -M --root {} --", shell_quote(rev));
+    let out = git_exec(handle, root, &args).await?;
+    if out.code != 0 {
+        let detail = if out.stderr.trim().is_empty() {
+            format!("退出码 {}", out.code)
+        } else {
+            out.stderr.trim().to_string()
+        };
+        return Err(format!("读取提交文件列表失败：{detail}"));
+    }
+    Ok(parse_name_status(&out.stdout))
+}
+
+fn parse_name_status(data: &[u8]) -> Vec<GitFileChange> {
+    let mut out = Vec::new();
+    for line in String::from_utf8_lossy(data).lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let status = parts.next().unwrap_or("").trim().to_string();
+        if status.is_empty() {
+            continue;
+        }
+        let first = parts.next().unwrap_or("").to_string();
+        if status.starts_with('R') || status.starts_with('C') {
+            out.push(GitFileChange {
+                status,
+                path: parts.next().unwrap_or("").to_string(),
+                old_path: Some(first),
+            });
+        } else {
+            out.push(GitFileChange { status, path: first, old_path: None });
+        }
+    }
+    out
+}
+
+pub async fn git_diff_exec<H>(
+    handle: &russh::client::Handle<H>,
+    root: &str,
+    from: &str,
+    to: Option<&str>,
+    path: Option<&str>,
+) -> Result<GitDiff, String>
+where
+    H: russh::client::Handler + Send + Sync,
+{
+    check_rev(from)?;
+    let mut args = format!("diff --no-color --no-ext-diff -M {}", shell_quote(from));
+    if let Some(t) = to {
+        check_rev(t)?;
+        args.push_str(&format!(" {}", shell_quote(t)));
+    }
+    if let Some(p) = path {
+        let rel = git_rel(root, p)?;
+        args.push_str(&format!(" -- {}", shell_quote(&rel)));
+    }
+    let out = git_exec(handle, root, &args).await?;
+    if out.code != 0 {
+        let detail = if out.stderr.trim().is_empty() {
+            format!("退出码 {}", out.code)
+        } else {
+            out.stderr.trim().to_string()
+        };
+        return Err(format!("生成差异失败：{detail}"));
+    }
+    Ok(GitDiff {
+        text: String::from_utf8_lossy(&out.stdout).into_owned(),
+        truncated: out.truncated,
+    })
+}
+
+pub async fn git_commit_diff_exec<H>(
+    handle: &russh::client::Handle<H>,
+    root: &str,
+    rev: &str,
+    path: &str,
+) -> Result<GitDiff, String>
+where
+    H: russh::client::Handler + Send + Sync,
+{
+    check_rev(rev)?;
+    let rel = git_rel(root, path)?;
+    // diff-tree --root 能覆盖首个提交；-M 让重命名按一次改动展示
+    let args = format!(
+        "diff-tree -p --root --no-color -M --no-commit-id {} -- {}",
+        shell_quote(rev),
+        shell_quote(&rel)
+    );
+    let out = git_exec(handle, root, &args).await?;
+    if out.code != 0 {
+        let detail = if out.stderr.trim().is_empty() {
+            format!("退出码 {}", out.code)
+        } else {
+            out.stderr.trim().to_string()
+        };
+        return Err(format!("生成提交差异失败：{detail}"));
+    }
+    Ok(GitDiff {
+        text: String::from_utf8_lossy(&out.stdout).into_owned(),
+        truncated: out.truncated,
+    })
+}
+
 // ---------- Tauri 命令 ----------
 
 fn job_tx(registry: &State<Mutex<SftpRegistry>>, sid: &str) -> Result<mpsc::UnboundedSender<SftpJob>, String> {
@@ -1984,6 +2358,79 @@ pub fn sftp_search_cancel(registry: State<'_, Mutex<SftpRegistry>>, search_id: S
     if let Some(flag) = registry.lock().unwrap().searches.get(&search_id) {
         flag.store(true, Ordering::Relaxed);
     }
+}
+
+#[tauri::command]
+pub async fn sftp_git_info(
+    registry: State<'_, Mutex<SftpRegistry>>,
+    sid: String,
+    dir: String,
+) -> Result<GitRepoInfo, String> {
+    let tx = job_tx(&registry, &sid)?;
+    let (r, rx) = oneshot::channel();
+    tx.send(SftpJob::GitInfo { dir, reply: r }).map_err(|_| "SFTP worker 已退出".to_string())?;
+    rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
+}
+
+#[tauri::command]
+pub async fn sftp_git_log(
+    registry: State<'_, Mutex<SftpRegistry>>,
+    sid: String,
+    root: String,
+    path: Option<String>,
+    follow: bool,
+    limit: u32,
+    skip: u32,
+) -> Result<Vec<GitCommit>, String> {
+    let tx = job_tx(&registry, &sid)?;
+    let (r, rx) = oneshot::channel();
+    tx.send(SftpJob::GitLog { root, path, follow, limit, skip, reply: r })
+        .map_err(|_| "SFTP worker 已退出".to_string())?;
+    rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
+}
+
+#[tauri::command]
+pub async fn sftp_git_files(
+    registry: State<'_, Mutex<SftpRegistry>>,
+    sid: String,
+    root: String,
+    rev: String,
+) -> Result<Vec<GitFileChange>, String> {
+    let tx = job_tx(&registry, &sid)?;
+    let (r, rx) = oneshot::channel();
+    tx.send(SftpJob::GitFiles { root, rev, reply: r }).map_err(|_| "SFTP worker 已退出".to_string())?;
+    rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
+}
+
+#[tauri::command]
+pub async fn sftp_git_diff(
+    registry: State<'_, Mutex<SftpRegistry>>,
+    sid: String,
+    root: String,
+    from: String,
+    to: Option<String>,
+    path: Option<String>,
+) -> Result<GitDiff, String> {
+    let tx = job_tx(&registry, &sid)?;
+    let (r, rx) = oneshot::channel();
+    tx.send(SftpJob::GitDiff { root, from, to, path, reply: r })
+        .map_err(|_| "SFTP worker 已退出".to_string())?;
+    rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
+}
+
+#[tauri::command]
+pub async fn sftp_git_commit_diff(
+    registry: State<'_, Mutex<SftpRegistry>>,
+    sid: String,
+    root: String,
+    rev: String,
+    path: String,
+) -> Result<GitDiff, String> {
+    let tx = job_tx(&registry, &sid)?;
+    let (r, rx) = oneshot::channel();
+    tx.send(SftpJob::GitCommitDiff { root, rev, path, reply: r })
+        .map_err(|_| "SFTP worker 已退出".to_string())?;
+    rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
 }
 
 #[tauri::command]
@@ -2581,7 +3028,7 @@ pub fn open_with_editor(
 
 #[cfg(test)]
 mod tests {
-    use super::{bom_encoding, encode_text, ext_lower, glob_escape, image_mime, local_list, local_mkdir, looks_binary, make_snippet, parse_filter_patterns, parse_grep_output, parse_rg_output, regex_escape, shell_quote, trim_incomplete_utf8};
+    use super::{bom_encoding, check_rev, encode_text, ext_lower, git_rel, glob_escape, image_mime, local_list, local_mkdir, looks_binary, make_snippet, parse_filter_patterns, parse_git_log, parse_grep_output, parse_name_status, parse_rg_output, regex_escape, shell_quote, trim_incomplete_utf8};
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -2728,5 +3175,50 @@ mod tests {
         // 父目录不存在时不应静默建多级
         assert!(local_mkdir(root.join("a/b/c").to_string_lossy().into_owned()).is_err());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn parses_git_log_with_unit_separators() {
+        let data = b"abc123\x1fabc\x1fAnn\x1fa@b.c\x1f1700000000\x1ffix it\x1ffix it\n\nbody line\n\x1e\
+                     def456\x1fdef\x1fBob\x1fb@b.c\x1f1700000100\x1fadd thing\x1fadd thing\n\x1e";
+        let commits = parse_git_log(data);
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].hash, "abc123");
+        assert_eq!(commits[0].short, "abc");
+        assert_eq!(commits[0].author, "Ann");
+        assert_eq!(commits[0].time, 1_700_000_000);
+        assert_eq!(commits[0].subject, "fix it");
+        assert_eq!(commits[0].message, "fix it\n\nbody line");
+        assert_eq!(commits[1].subject, "add thing");
+    }
+
+    #[test]
+    fn parses_git_name_status_with_renames() {
+        let data = b"M\tsrc/a.ts\nR100\told/name.ts\tnew/name.ts\nA\tadded.txt\nD\tgone.txt\n";
+        let files = parse_name_status(data);
+        assert_eq!(files.len(), 4);
+        assert_eq!(files[0].status, "M");
+        assert_eq!(files[0].path, "src/a.ts");
+        assert_eq!(files[1].status, "R100");
+        assert_eq!(files[1].old_path.as_deref(), Some("old/name.ts"));
+        assert_eq!(files[1].path, "new/name.ts");
+        assert_eq!(files[3].status, "D");
+        assert_eq!(files[3].path, "gone.txt");
+    }
+
+    #[test]
+    fn git_relative_path_must_stay_inside_root() {
+        assert_eq!(git_rel("/srv/repo", "/srv/repo/src/a.rs").unwrap(), "src/a.rs");
+        assert!(git_rel("/srv/repo", "/srv/repo2/a.rs").is_err());
+        assert!(git_rel("/srv/repo", "/etc/passwd").is_err());
+        assert!(git_rel("/srv/repo", "/srv/repo").is_err());
+    }
+
+    #[test]
+    fn git_rev_rejects_option_like_values() {
+        assert!(check_rev("abc123").is_ok());
+        assert!(check_rev("--output=/tmp/x").is_err());
+        assert!(check_rev("").is_err());
+        assert!(check_rev("a b").is_err());
     }
 }

@@ -3,9 +3,10 @@
   import { invoke } from '@tauri-apps/api/core';
   import { SvelteSet } from 'svelte/reactivity';
   import FilePreview from './FilePreview.svelte';
+  import GitPanel from './GitPanel.svelte';
 
-  type Props = { sid: string };
-  let { sid }: Props = $props();
+  type Props = { sid: string; profileId?: string };
+  let { sid, profileId = '' }: Props = $props();
 
   type Entry = {
     name: string; path: string; size: number; is_dir: boolean;
@@ -19,6 +20,7 @@
   type SearchMode = 'name' | 'text';
   type FileTab = { id: number; path: string; name: string; line?: number };
   type PathInfo = { path: string; name: string; is_dir: boolean };
+  type GitInfo = { is_repo: boolean; root: string; branch: string };
 
   const MAX_ROWS_PER_DIR = 3000;
   const MAX_DEPTH = 32;
@@ -66,6 +68,13 @@
   let searchInputEl: HTMLInputElement | undefined = $state();
   let searchSeq = 0;
   const expandedGroups = new SvelteSet<string>();
+
+  let workdir = $state('');
+  let gitInfo = $state<GitInfo | null>(null);
+  let workdirErr = $state('');
+  let workdirChecking = $state(false);
+  let gitOpen = $state(false);
+  let gitFile = $state<string | null>(null);
 
   const hitGroups = $derived.by(() => {
     const map = new Map<string, { path: string; name: string; size: number; hits: SearchHit[] }>();
@@ -257,6 +266,73 @@
     activePath = null;
     await init();
   }
+
+  // ---- 工作目录 / Git ----
+  async function checkWorkdir(dir: string, persist = false) {
+    workdir = dir;
+    workdirErr = '';
+    gitInfo = null;
+    workdirChecking = true;
+    try {
+      const info = await invoke<GitInfo>('sftp_git_info', { sid, dir });
+      if (workdir !== dir) return;
+      gitInfo = info;
+      if (!info.is_repo) workdirErr = '该目录下没有 .git，Git 功能未启用';
+    } catch (e) {
+      if (workdir === dir) workdirErr = String(e);
+    } finally {
+      if (workdir === dir) workdirChecking = false;
+    }
+    if (persist && profileId) {
+      void invoke('set_workdir', { profileId, path: dir }).catch(() => {});
+    }
+  }
+
+  function clearWorkdir() {
+    workdir = '';
+    gitInfo = null;
+    workdirErr = '';
+    workdirChecking = false;
+    if (profileId) void invoke('set_workdir', { profileId, path: null }).catch(() => {});
+  }
+
+  function selectedDir(): string | null {
+    if (activePath === '/') return '/';
+    const row = rows.find((r) => r.path === activePath);
+    if (row) return row.isDir ? row.path : parentDirOf(row.path);
+    const p = activeFileTab?.path ?? activePath;
+    return p ? parentDirOf(p) : null;
+  }
+
+  function setWorkdirFromSelection() {
+    const dir = selectedDir();
+    if (!dir) {
+      workdirErr = '先在左侧选中一个目录或文件';
+      return;
+    }
+    void checkWorkdir(dir, true);
+  }
+
+  function inRepo(p: string): boolean {
+    if (!gitInfo?.is_repo) return false;
+    const root = gitInfo.root.replace(/\/+$/, '');
+    return p === root || p.startsWith(root + '/');
+  }
+
+  function openGit(file: string | null = null) {
+    if (!gitInfo?.is_repo) return;
+    gitFile = file;
+    gitOpen = true;
+  }
+
+  async function loadSavedWorkdir() {
+    if (!profileId) return;
+    try {
+      const saved = await invoke<string | null>('get_workdir', { profileId });
+      if (saved) await checkWorkdir(saved);
+    } catch { /* 没有记录或读取失败时保持未设置 */ }
+  }
+  void loadSavedWorkdir();
 
   // 应用内保存后大小/时间会变，重载文件所在目录让树里的元数据跟上
   async function refreshParentDir(file: string) {
@@ -495,6 +571,24 @@
       <button class="jumpbtn" disabled={jumping} onclick={() => void jumpToPath()} title="定位或打开">{jumping ? '…' : '→'}</button>
     </div>
     {#if jumpError}<div class="jumperr">{jumpError}</div>{/if}
+    <div class="wbar" title="Git 功能以工作目录为范围；目录下有 .git 时自动启用">
+      <span class="wlab">工作目录</span>
+      {#if workdir}
+        <span class="wpath" title={workdir}>{workdir}</span>
+        <button class="wx" onclick={clearWorkdir} title="清除工作目录" aria-label="清除工作目录">✕</button>
+      {:else}
+        <span class="wnone">未设置</span>
+      {/if}
+      <span class="wspacer"></span>
+      <button class="wset" disabled={workdirChecking} onclick={setWorkdirFromSelection}
+              title="把当前选中的目录设为工作目录（选中的是文件则用其所在目录）">设为当前目录</button>
+      {#if workdirChecking}
+        <span class="wspin" title="检测 Git 仓库中…"></span>
+      {:else if gitInfo?.is_repo}
+        <button class="wgit" onclick={() => openGit(null)} title="查看整个仓库的提交记录">Git 日志</button>
+      {/if}
+    </div>
+    {#if workdirErr}<div class="werr">{workdirErr}</div>{/if}
     {#if fatal}
       <div class="side-err">
         <div>{fatal}</div>
@@ -549,6 +643,7 @@
           <div class="fpane" class:active={t.id === activeTabId}>
             <FilePreview {sid} path={t.path} name={t.name} line={t.line} active={t.id === activeTabId}
                          onSaved={(p) => void refreshParentDir(p)}
+                         onGit={inRepo(t.path) ? () => openGit(t.path) : undefined}
                          onEditingChange={(v) => { if (v) editingTabs.add(t.id); else editingTabs.delete(t.id); }} />
           </div>
         {/each}
@@ -673,6 +768,12 @@
       </div>
     </div>
   {/if}
+
+  {#if gitOpen && gitInfo?.is_repo}
+    <GitPanel sid={sid} root={gitInfo.root} branch={gitInfo.branch} filePath={gitFile}
+              onClose={() => (gitOpen = false)}
+              onOpenFile={(p) => { gitOpen = false; openFile(p, p.split('/').pop() || p); }} />
+  {/if}
 </div>
 
 <style>
@@ -689,6 +790,21 @@
   .jumpbtn { padding: 2px 8px; border-radius: 4px; border: 1px solid #444; background: #2a2a2a; color: #8ab4f8; cursor: pointer; font-size: 12px; }
   .jumpbtn:disabled { opacity: .5; cursor: default; }
   .jumperr { padding: 2px 8px; color: #e57373; font-size: 11px; word-break: break-all; }
+  .wbar { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; padding: 4px 6px; border-bottom: 1px solid #2a2a2a; font-size: 11px; }
+  .wlab { color: #777; flex-shrink: 0; }
+  .wpath { flex: 1 1 90px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #bbb; }
+  .wnone { color: #666; flex: 1; }
+  .wspacer { flex: 1 0 0; }
+  .wx { background: none; border: none; color: #888; cursor: pointer; padding: 0 2px; font-size: 11px; flex-shrink: 0; }
+  .wx:hover { color: #e57373; }
+  .wset { background: #232323; border: 1px solid #3a3a3a; color: #bbb; border-radius: 4px; padding: 2px 7px; font-size: 11px; cursor: pointer; flex-shrink: 0; }
+  .wset:hover:not(:disabled) { border-color: #8ab4f8; color: #8ab4f8; }
+  .wset:disabled { opacity: .5; cursor: default; }
+  .wgit { background: #233a5c; border: 1px solid #4c8bf5; color: #cfe1ff; border-radius: 4px; padding: 2px 8px; font-size: 11px; cursor: pointer; flex-shrink: 0; }
+  .wgit:hover { background: #2c4a73; }
+  .wspin { width: 10px; height: 10px; border: 2px solid #445; border-top-color: #8ab4f8; border-radius: 50%; display: inline-block; animation: wspin .8s linear infinite; flex-shrink: 0; }
+  @keyframes wspin { to { transform: rotate(360deg); } }
+  .werr { padding: 2px 8px 4px; color: #e6a23c; font-size: 11px; word-break: break-all; }
   .side-msg { padding: 14px; color: #777; }
   .side-err { padding: 14px; color: #e57373; display: flex; flex-direction: column; gap: 10px; }
   .side-err button { align-self: flex-start; background: #232323; border: 1px solid #3a3a3a; color: #ccc; border-radius: 5px; padding: 3px 10px; cursor: pointer; }
