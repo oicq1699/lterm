@@ -81,7 +81,11 @@ jobs:
     needs: build
     runs-on: ubuntu-22.04
     steps:
+      # 生成说明要取到上一个标签，浅克隆只有当前提交，必须拉全量历史与标签
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - uses: actions/download-artifact@v4
         with:
@@ -89,14 +93,22 @@ jobs:
           pattern: lterm-*
           merge-multiple: true
 
+      # 说明同时作为 Release 正文与 latest.json 的 notes，应用内「本次变化」直接读这份
+      - name: Generate release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node scripts/release-notes.mjs "$TAG" release-notes.txt
+
       - name: Generate latest.json
-        run: node scripts/make-latest-json.mjs "${GITHUB_REF_NAME#v}" "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node scripts/make-latest-json.mjs "${TAG#v}" "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" release release-notes.txt
 
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
           files: release/*
+          body_path: release-notes.txt
           fail_on_unmatched_files: true
-          generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

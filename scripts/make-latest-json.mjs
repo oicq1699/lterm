@@ -1,11 +1,11 @@
 // 由 CI 调用：把签名后的安装包汇总成 Tauri updater 的 latest.json。
-// 用法：node scripts/make-latest-json.mjs <version> <baseUrl> <dir>
+// 用法：node scripts/make-latest-json.mjs <version> <baseUrl> <dir> [notesFile]
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const [version, baseUrl, dir] = process.argv.slice(2);
+const [version, baseUrl, dir, notesFile] = process.argv.slice(2);
 if (!version || !baseUrl || !dir) {
-  console.error('用法: node scripts/make-latest-json.mjs <version> <baseUrl> <dir>');
+  console.error('用法: node scripts/make-latest-json.mjs <version> <baseUrl> <dir> [notesFile]');
   process.exit(1);
 }
 
@@ -41,7 +41,7 @@ if (Object.keys(platforms).length === 0) {
 
 const manifest = {
   version,
-  notes: '',
+  notes: notesFile ? readFileSync(notesFile, 'utf8').trim() : '',
   pub_date: new Date().toISOString(),
   platforms,
 };
