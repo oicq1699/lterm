@@ -12,6 +12,14 @@
   };
   let { sid, root, branch = '', filePath = null, onClose, onOpenFile }: Props = $props();
 
+  // 部分 WebView 在列表项获得焦点或原生 tooltip 刚消失时会丢掉随后的 click；
+  // 关闭同时挂 pointerdown，不把能否关窗押在 click 是否送达上。
+  function closeOnPointer(e: PointerEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    onClose();
+  }
+
   type Commit = {
     hash: string; short: string; author: string; email: string;
     time: number; subject: string; message: string;
@@ -255,7 +263,7 @@
 
 <svelte:window onkeydown={(e) => { if (e.key === 'Escape') { e.preventDefault(); onClose(); } }} />
 
-<button class="gmask" aria-label="关闭 Git 记录" onclick={onClose}></button>
+<button class="gmask" aria-label="关闭 Git 记录" onpointerdown={closeOnPointer} onclick={onClose}></button>
 <div class="gdlg" role="dialog" aria-modal="true" aria-label="Git 记录">
   <header class="ghead">
     <div class="gtitle">
@@ -264,7 +272,7 @@
     </div>
     {#if branch}<span class="gbranch" title="当前分支">⎇ {branch}</span>{/if}
     <span class="gspacer"></span>
-    <button class="gx" onclick={onClose} aria-label="关闭">✕</button>
+    <button class="gx" type="button" onpointerdown={closeOnPointer} onclick={onClose} aria-label="关闭">✕</button>
   </header>
 
   <div class="gtabs">
@@ -279,6 +287,7 @@
     {/if}
     <span class="gspacer"></span>
     <button class="greload" onclick={reload} title="重新读取">⟳</button>
+    <button class="gx2" type="button" onpointerdown={closeOnPointer} onclick={onClose} aria-label="关闭 Git 记录">关闭</button>
   </div>
 
   <div class="gbody">
@@ -397,7 +406,7 @@
   .gdlg { position: fixed; z-index: 121; left: 50%; top: 6vh; transform: translateX(-50%); width: 1080px; max-width: 95vw; height: 80vh;
     display: flex; flex-direction: column; background: #1d1d1d; border: 1px solid #3a3a3a; border-radius: 8px;
     box-shadow: 0 12px 36px rgba(0, 0, 0, .6); overflow: hidden; }
-  .ghead { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid #2a2a2a; flex-shrink: 0; }
+  .ghead { position: relative; z-index: 2; display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid #2a2a2a; flex-shrink: 0; }
   .gtitle { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
   .gname { color: #eee; font-weight: 600; }
   .groot { color: #777; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px; }
@@ -405,7 +414,7 @@
   .gspacer { flex: 1; }
   .gx { background: none; border: none; color: #999; cursor: pointer; font-size: 14px; }
   .gx:hover { color: #fff; }
-  .gtabs { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-bottom: 1px solid #2a2a2a; flex-shrink: 0; }
+  .gtabs { position: relative; z-index: 2; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-bottom: 1px solid #2a2a2a; flex-shrink: 0; }
   .gtabs > button { background: none; border: 1px solid transparent; color: #999; border-radius: 5px; padding: 3px 10px; font-size: 12.5px; cursor: pointer; }
   .gtabs > button:hover:not(:disabled) { color: #cfe1ff; }
   .gtabs > button.on { background: #233a5c; border-color: #4c8bf5; color: #cfe1ff; }
@@ -413,7 +422,9 @@
   .gsub { color: #8ab4f8; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 360px; }
   .gfollow { display: flex; align-items: center; gap: 5px; color: #999; font-size: 12px; cursor: pointer; flex-shrink: 0; }
   .greload { margin-left: auto; }
-  .gbody { flex: 1; min-height: 0; display: flex; }
+  .gx2 { background: #232323; border: 1px solid #3a3a3a; color: #bbb; border-radius: 5px; padding: 3px 10px; font-size: 12px; cursor: pointer; flex-shrink: 0; }
+  .gx2:hover { border-color: #8ab4f8; color: #8ab4f8; }
+  .gbody { flex: 1; min-height: 0; display: flex; overflow: hidden; }
   .glist { width: 400px; flex-shrink: 0; border-right: 1px solid #2a2a2a; overflow-y: auto; padding: 0 4px 8px; }
   .gc { display: flex; align-items: flex-start; gap: 6px; padding: 7px 8px; border-radius: 5px; cursor: pointer; }
   .gc:hover { background: #262626; }
