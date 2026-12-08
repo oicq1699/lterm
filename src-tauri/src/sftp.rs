@@ -97,6 +97,13 @@ pub struct GitDiff {
 }
 
 #[derive(Clone, Serialize)]
+pub struct GitCommitFiles {
+    pub files: Vec<GitFileChange>,
+    /// 改动文件超过上限，列表只保留了前一部分
+    pub truncated: bool,
+}
+
+#[derive(Clone, Serialize)]
 pub struct SearchHit {
     pub path: String,
     pub name: String,
@@ -341,7 +348,7 @@ pub enum SftpJob {
     GitFiles {
         root: String,
         rev: String,
-        reply: oneshot::Sender<Result<Vec<GitFileChange>, String>>,
+        reply: oneshot::Sender<Result<GitCommitFiles, String>>,
     },
     GitDiff {
         root: String,
@@ -1302,6 +1309,10 @@ fn need_rg_hint(encoding: &str) -> String {
 
 const EXEC_MAX_STDOUT: usize = 8 * 1024 * 1024;
 const EXEC_MAX_STDERR: usize = 64 * 1024;
+/// 一次提交最多展示的改动文件数：超大提交（初始导入等）不把 WebView 卡死
+const GIT_MAX_FILES: usize = 1000;
+/// 单次 diff 送往前端的最大字节数
+const GIT_DIFF_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 struct ExecResult {
     stdout: Vec<u8>,
@@ -1761,6 +1772,16 @@ fn git_cmd(root: &str, args: &str) -> String {
     )
 }
 
+/// 按 UTF-8 字符边界截断，返回 (文本, 是否发生了截断)
+fn truncate_text(mut s: String, max: usize) -> (String, bool) {
+    if s.len() <= max {
+        return (s, false);
+    }
+    let cut = (0..=max).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+    s.truncate(cut);
+    (s, true)
+}
+
 async fn git_exec<H>(
     handle: &russh::client::Handle<H>,
     root: &str,
@@ -1884,7 +1905,7 @@ pub async fn git_files_exec<H>(
     handle: &russh::client::Handle<H>,
     root: &str,
     rev: &str,
-) -> Result<Vec<GitFileChange>, String>
+) -> Result<GitCommitFiles, String>
 where
     H: russh::client::Handler + Send + Sync,
 {
@@ -1899,7 +1920,11 @@ where
         };
         return Err(format!("读取提交文件列表失败：{detail}"));
     }
-    Ok(parse_name_status(&out.stdout))
+    // 超大提交只保留前 GIT_MAX_FILES 个文件，避免前端一次渲染十万行
+    let files = parse_name_status(&out.stdout);
+    let truncated = out.truncated || files.len() > GIT_MAX_FILES;
+    let files = files.into_iter().take(GIT_MAX_FILES).collect();
+    Ok(GitCommitFiles { files, truncated })
 }
 
 fn parse_name_status(data: &[u8]) -> Vec<GitFileChange> {
@@ -1956,10 +1981,8 @@ where
         };
         return Err(format!("生成差异失败：{detail}"));
     }
-    Ok(GitDiff {
-        text: String::from_utf8_lossy(&out.stdout).into_owned(),
-        truncated: out.truncated,
-    })
+    let (text, cut) = truncate_text(String::from_utf8_lossy(&out.stdout).into_owned(), GIT_DIFF_MAX_BYTES);
+    Ok(GitDiff { text, truncated: out.truncated || cut })
 }
 
 pub async fn git_commit_diff_exec<H>(
@@ -1988,10 +2011,8 @@ where
         };
         return Err(format!("生成提交差异失败：{detail}"));
     }
-    Ok(GitDiff {
-        text: String::from_utf8_lossy(&out.stdout).into_owned(),
-        truncated: out.truncated,
-    })
+    let (text, cut) = truncate_text(String::from_utf8_lossy(&out.stdout).into_owned(), GIT_DIFF_MAX_BYTES);
+    Ok(GitDiff { text, truncated: out.truncated || cut })
 }
 
 // ---------- Tauri 命令 ----------
@@ -2395,7 +2416,7 @@ pub async fn sftp_git_files(
     sid: String,
     root: String,
     rev: String,
-) -> Result<Vec<GitFileChange>, String> {
+) -> Result<GitCommitFiles, String> {
     let tx = job_tx(&registry, &sid)?;
     let (r, rx) = oneshot::channel();
     tx.send(SftpJob::GitFiles { root, rev, reply: r }).map_err(|_| "SFTP worker 已退出".to_string())?;

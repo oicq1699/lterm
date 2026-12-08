@@ -17,6 +17,7 @@
     time: number; subject: string; message: string;
   };
   type FileChange = { status: string; path: string; old_path: string | null };
+  type CommitFiles = { files: FileChange[]; truncated: boolean };
   type DiffOut = { text: string; truncated: boolean };
   type Scope = 'repo' | 'file';
 
@@ -36,6 +37,7 @@
   let detailCommit = $state<Commit | null>(null);
 
   let files = $state.raw<FileChange[]>([]);
+  let filesTruncated = $state(false);
   let filesLoading = $state(false);
   let filesError = $state('');
   let filesSeq = 0;
@@ -47,6 +49,12 @@
   let diffSeq = 0;
 
   const trimRoot = $derived(root.replace(/\/+$/, '') || '/');
+
+  const MESSAGE_MAX = 100_000;
+  const detailMsg = $derived.by(() => {
+    const m = detailCommit?.message ?? '';
+    return m.length > MESSAGE_MAX ? `${m.slice(0, MESSAGE_MAX)}\n…（提交信息过长，已截断）` : m;
+  });
 
   function rel(p: string): string {
     const r = trimRoot;
@@ -85,6 +93,7 @@
   function resetDetail() {
     detailCommit = null;
     files = [];
+    filesTruncated = false;
     filesError = '';
     filesLoading = false;
     filesSeq++;
@@ -131,13 +140,15 @@
     diffTitle = '';
     diffSeq++;
     files = [];
+    filesTruncated = false;
     filesError = '';
     const my = ++filesSeq;
     filesLoading = true;
     try {
-      const r = await invoke<FileChange[]>('sftp_git_files', { sid, root: trimRoot, rev: c.hash });
+      const r = await invoke<CommitFiles>('sftp_git_files', { sid, root: trimRoot, rev: c.hash });
       if (my !== filesSeq) return;
-      files = r;
+      files = r.files;
+      filesTruncated = r.truncated;
     } catch (e) {
       if (my === filesSeq) filesError = String(e);
     } finally {
@@ -321,52 +332,62 @@
         </div>
       {/if}
 
-      {#if diffLoading}
-        <div class="gmsg">生成差异…</div>
-      {:else if diffError}
-        <div class="gmsg err">{diffError}</div>
-      {:else if diff}
-        <div class="dhead">
-          <span class="dtitle" title={diffTitle}>{diffTitle}</span>
-          {#if diff.truncated}<span class="dwarn">输出过大，已截断</span>{/if}
-          <span class="gspacer"></span>
-          <button class="dback" onclick={closeDiff}>返回提交详情</button>
-        </div>
-        <DiffView text={diff.text} />
-      {:else if detailCommit}
-        <div class="det">
-          <div class="dsubj">{detailCommit.subject || '（无提交信息）'}</div>
-          <div class="dmeta">
-            {detailCommit.author} &lt;{detailCommit.email}&gt; · {fmtTime(detailCommit.time)} · {detailCommit.hash}
+      <svelte:boundary>
+        {#if diffLoading}
+          <div class="gmsg">生成差异…</div>
+        {:else if diffError}
+          <div class="gmsg err">{diffError}</div>
+        {:else if diff}
+          <div class="dhead">
+            <span class="dtitle" title={diffTitle}>{diffTitle}</span>
+            {#if diff.truncated}<span class="dwarn">输出过大，已截断</span>{/if}
+            <span class="gspacer"></span>
+            <button class="dback" onclick={closeDiff}>返回提交详情</button>
           </div>
-          {#if detailCommit.message}<pre class="dmsg">{detailCommit.message}</pre>{/if}
-          <div class="dflabel">改动文件 · {filesLoading ? '…' : files.length}</div>
-          {#if filesError}
-            <div class="gmsg err">{filesError}</div>
-          {:else if filesLoading}
-            <div class="gmsg">读取中…</div>
-          {:else if !files.length}
-            <div class="gmsg">没有文件改动</div>
-          {:else}
-            <div class="dfiles">
-              {#each files as f (f.status + ':' + f.path)}
-                <button class="dfile" onclick={() => openCommitFile(f)} ondblclick={() => openWorktreeFile(f)}
-                        title="点击查看这个文件在该提交中的改动；双击打开工作区文件">
-                  <span class="st" class:st-a={statusLetter(f.status) === 'A'}
-                        class:st-m={statusLetter(f.status) === 'M'}
-                        class:st-d={statusLetter(f.status) === 'D'}
-                        class:st-r={statusLetter(f.status) === 'R'}>{statusLetter(f.status)}</span>
-                  <span class="dp" title={f.path}>
-                    {#if f.old_path && f.old_path !== f.path}<span class="oldp">{f.old_path}</span> → {/if}{f.path}
-                  </span>
-                </button>
-              {/each}
+          <DiffView text={diff.text} />
+        {:else if detailCommit}
+          <div class="det">
+            <div class="dsubj">{detailCommit.subject || '（无提交信息）'}</div>
+            <div class="dmeta">
+              {detailCommit.author} &lt;{detailCommit.email}&gt; · {fmtTime(detailCommit.time)} · {detailCommit.hash}
             </div>
-          {/if}
-        </div>
-      {:else}
-        <div class="gempty">点击左侧提交查看改动详情；在「当前文件」下可比较版本</div>
-      {/if}
+            {#if detailMsg}<pre class="dmsg">{detailMsg}</pre>{/if}
+            <div class="dflabel">改动文件 · {filesLoading ? '…' : files.length}</div>
+            {#if filesError}
+              <div class="gmsg err">{filesError}</div>
+            {:else if filesLoading}
+              <div class="gmsg">读取中…</div>
+            {:else if !files.length}
+              <div class="gmsg">没有文件改动</div>
+            {:else}
+              <div class="dfiles">
+                {#each files as f (f.status + ':' + f.path)}
+                  <button class="dfile" onclick={() => openCommitFile(f)} ondblclick={() => openWorktreeFile(f)}
+                          title="点击查看这个文件在该提交中的改动；双击打开工作区文件">
+                    <span class="st" class:st-a={statusLetter(f.status) === 'A'}
+                          class:st-m={statusLetter(f.status) === 'M'}
+                          class:st-d={statusLetter(f.status) === 'D'}
+                          class:st-r={statusLetter(f.status) === 'R'}>{statusLetter(f.status)}</span>
+                    <span class="dp" title={f.path}>
+                      {#if f.old_path && f.old_path !== f.path}<span class="oldp">{f.old_path}</span> → {/if}{f.path}
+                    </span>
+                  </button>
+                {/each}
+              </div>
+              {#if filesTruncated}<div class="dwarn trunc">改动文件过多，仅列出前 {files.length} 个</div>{/if}
+            {/if}
+          </div>
+        {:else}
+          <div class="gempty">点击左侧提交查看改动详情；在「当前文件」下可比较版本</div>
+        {/if}
+
+        {#snippet failed(error, reset)}
+          <div class="gmsg err">
+            内容渲染失败：{error}
+            <button class="gmore" onclick={reset}>重试</button>
+          </div>
+        {/snippet}
+      </svelte:boundary>
     </div>
   </div>
 </div>
@@ -420,6 +441,7 @@
   .dhead { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid #2a2a2a; flex-shrink: 0; }
   .dtitle { color: #cfe1ff; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; }
   .dwarn { color: #e6a23c; font-size: 11.5px; flex-shrink: 0; }
+  .dwarn.trunc { display: block; padding: 6px 2px; }
   .dback { background: #232323; border: 1px solid #3a3a3a; color: #bbb; border-radius: 5px; padding: 2px 10px; font-size: 12px; cursor: pointer; flex-shrink: 0; }
   .dback:hover { border-color: #8ab4f8; color: #8ab4f8; }
   .dsubj { color: #eee; font-size: 15px; font-weight: 600; }
