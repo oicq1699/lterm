@@ -345,10 +345,24 @@
     let compBuffer = '';
     let lastCommitAt = 0;
     let last229At = 0;
+    // 同一份提交可能以 compositionend 和 input(insertFromComposition) 两种通道到达，
+    // 先后顺序因 WebKit 版本而异；用「物理按键序号 + 内容」判定是否同一份，
+    // 只放行一份——不能只看时间窗，否则快速连按两个相同标点会被误判为重复。
+    let keySeq = 0;
+    let endSentText = '';
+    let endSentSeq = -1;
+    let endSentAt = 0;
+    let fbSentText = '';
+    let fbSentSeq = -1;
+    let fbSentAt = 0;
     // 229 只作**有时效**的证据（每次 229 刷新），绝不永久置位：
     // 否则一次无配对的 229（如切输入法时的 Shift）就会把后续所有按键吞掉。
-    const inCompWindow = () =>
-      compActive || (Date.now() - last229At < 250) || (Date.now() - lastCommitAt < 150);
+    // 这个窗口只用于拦截候选确认用的控制键；可打印字符必须放行——
+    // 中文刚上屏后用户常紧接着敲标点/字母，按时间窗一律拦截会把“中文,”的逗号吞掉。
+    const inResidualWindow = () =>
+      Date.now() - last229At < 250 || Date.now() - lastCommitAt < 150;
+    const isPrintableKey = (ev: KeyboardEvent) =>
+      ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
     let sendQ: Promise<void> = Promise.resolve();
     function sendText(s: string) {
       if (!term || dead) { if (imeDbg) console.warn('[ime] sendText skipped: term?', !!term, 'dead=', dead); return; }
@@ -396,17 +410,47 @@
         compBuffer = '';
         helperTa.value = '';
         if (final) {
-          if (imeDbg) console.log('[ime] COMMIT', JSON.stringify(final));
-          sendText(final);
+          if (final === fbSentText && keySeq === fbSentSeq && Date.now() - fbSentAt < 500) {
+            if (imeDbg) console.log('[ime] skip duplicate end', JSON.stringify(final));
+          } else {
+            endSentText = final;
+            endSentSeq = keySeq;
+            endSentAt = Date.now();
+            if (imeDbg) console.log('[ime] COMMIT', JSON.stringify(final));
+            sendText(final);
+          }
         }
       }, true);
       termHost!.addEventListener('keydown', (e) => {
         const ev = e as KeyboardEvent;
-        if (ev.keyCode === 229) last229At = Date.now(); // 无 compositionstart 时的周期证据，仅 250ms 内有效
-        if (inCompWindow()) { dbgEv('keydown(blocked)', ev); ev.stopPropagation(); ev.preventDefault(); }
+        keySeq++;
+        if (ev.keyCode === 229) {
+          // 229 是 IME 处理中的键：xterm 自身也跳过它，但会顺带读取 textarea，
+          // 放行会走它的另一条发送路径造成重复，所以始终拦下。
+          last229At = Date.now();
+          dbgEv('keydown(blocked,229)', ev);
+          ev.stopPropagation(); ev.preventDefault();
+          return;
+        }
+        if (compActive) {
+          dbgEv('keydown(blocked,comp)', ev);
+          ev.stopPropagation(); ev.preventDefault();
+          return;
+        }
+        // 提交后的残留窗口只拦非字符键（候选确认的回车/方向键等），
+        // 以及提交瞬间可能残留的空格（选词键）；标点/字母/数字必须放行
+        const fastAfterCommit = Date.now() - lastCommitAt < 50;
+        if (inResidualWindow() && (!isPrintableKey(ev) || (ev.key === ' ' && fastAfterCommit))) {
+          dbgEv('keydown(blocked,residual)', ev);
+          ev.stopPropagation(); ev.preventDefault();
+        }
       }, true);
       termHost!.addEventListener('keypress', (e) => {
-        if (inCompWindow()) { dbgEv('keypress(blocked)', e); e.stopPropagation(); e.preventDefault(); }
+        const ev = e as KeyboardEvent;
+        if (compActive || (ev.key === ' ' && Date.now() - lastCommitAt < 50)) {
+          dbgEv('keypress(blocked)', ev);
+          ev.stopPropagation(); ev.preventDefault();
+        }
       }, true);
       termHost!.addEventListener('beforeinput', (e) => {
         const ev = e as InputEvent;
@@ -414,11 +458,36 @@
       }, true);
       termHost!.addEventListener('input', (e) => {
         const ev = e as InputEvent;
-        if (compActive || isCompInput(ev)) {
-          dbgEv('input(blocked)', ev);
-          if (isCompInput(ev)) helperTa.value = '';
-          ev.stopPropagation();
+        if (ev.inputType !== 'insertFromComposition') {
+          // 组合预览（拼音）不能漏给 xterm，否则会中途上屏；普通 insertText 交给 xterm
+          if (isCompInput(ev)) {
+            dbgEv('input(blocked)', ev);
+            helperTa.value = '';
+            ev.stopPropagation();
+          }
+          return;
         }
+        // insertFromComposition 本身就是「已提交」的文本。fcitx 有时不发 compositionend，
+        // 只走这条通道；此时必须自己发送，否则紧随中文的标点会静默丢失。
+        // 仍有组合周期（compActive）时交给 compositionend 统一上屏，避免同一句重复。
+        ev.stopPropagation();
+        const final = ev.data || helperTa.value;
+        helperTa.value = '';
+        if (!final || compActive) return;
+        if (final === endSentText && keySeq === endSentSeq && Date.now() - endSentAt < 500) {
+          if (imeDbg) console.log('[ime] skip duplicate input', JSON.stringify(final));
+          return;
+        }
+        if (final === fbSentText && keySeq === fbSentSeq && Date.now() - fbSentAt < 500) {
+          if (imeDbg) console.log('[ime] skip repeated input', JSON.stringify(final));
+          return;
+        }
+        fbSentText = final;
+        fbSentSeq = keySeq;
+        fbSentAt = Date.now();
+        lastCommitAt = Date.now();
+        if (imeDbg) console.log('[ime] COMMIT(input)', JSON.stringify(final));
+        sendText(final);
       }, true);
       // 失焦即视为组合周期结束，避免 compositionend 缺失时状态卡死
       helperTa.addEventListener('blur', () => { compActive = false; compBuffer = ''; }, true);
