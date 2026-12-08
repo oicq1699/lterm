@@ -26,6 +26,14 @@ pub struct DirPair {
     pub fwds: Vec<FwdRecord>,
     /// 文件浏览窗口设置的工作目录（Git 功能以此为仓库范围）
     pub workdir: Option<String>,
+    /// 工作目录历史，最新在前
+    pub workdir_hist: Vec<String>,
+}
+
+#[derive(Clone, Default, Serialize)]
+pub struct WorkdirState {
+    pub path: Option<String>,
+    pub hist: Vec<String>,
 }
 
 pub struct DirState {
@@ -67,14 +75,22 @@ impl DirState {
         self.persist()
     }
 
-    pub fn workdir(&self, profile_id: &str) -> Option<String> {
-        self.dirs.get(profile_id).and_then(|e| e.workdir.clone())
+    pub fn workdir_state(&self, profile_id: &str) -> WorkdirState {
+        match self.dirs.get(profile_id) {
+            Some(e) => WorkdirState { path: e.workdir.clone(), hist: e.workdir_hist.clone() },
+            None => WorkdirState::default(),
+        }
     }
 
-    /// None 表示清除
+    /// None 表示清除当前工作目录；历史记录保留
     pub fn set_workdir(&mut self, profile_id: &str, workdir: Option<String>) -> Result<(), String> {
         let e = self.dirs.entry(profile_id.to_string()).or_default();
         e.workdir = workdir.filter(|p| !p.is_empty());
+        if let Some(path) = &e.workdir {
+            e.workdir_hist.retain(|p| p != path);
+            e.workdir_hist.insert(0, path.clone());
+            e.workdir_hist.truncate(10);
+        }
         self.persist()
     }
 
@@ -127,8 +143,8 @@ pub fn set_dir_state(
 
 /// 一次成功传输之后记下两侧所在目录；只有真的传过东西才算历史
 #[tauri::command]
-pub fn get_workdir(store: State<'_, Mutex<DirState>>, profile_id: String) -> Option<String> {
-    store.lock().ok().and_then(|st| st.workdir(&profile_id))
+pub fn get_workdir_state(store: State<'_, Mutex<DirState>>, profile_id: String) -> WorkdirState {
+    store.lock().map(|st| st.workdir_state(&profile_id)).unwrap_or_default()
 }
 
 #[tauri::command]
@@ -227,6 +243,23 @@ mod tests {
         let legacy = DirState::load(&dir).unwrap();
         assert_eq!(legacy.get("old").local.as_deref(), Some("/tmp"));
         assert!(legacy.get("old").remote_hist.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workdir_history_dedupes_caps_and_clears_path() {
+        let dir = std::env::temp_dir().join(format!("lterm-dirstate-wd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = DirState::load(&dir).unwrap();
+        for p in ["/a", "/b", "/a", "/c", "/d", "/e", "/f", "/g", "/h", "/i", "/j", "/k"] {
+            st.set_workdir("p1", Some(p.into())).unwrap();
+        }
+        st.set_workdir("p1", None).unwrap();
+        let r = DirState::load(&dir).unwrap().workdir_state("p1");
+        assert_eq!(r.path, None, "清除只清当前目录");
+        assert_eq!(r.hist.len(), 10, "历史最多保留 10 条");
+        assert_eq!(r.hist[0], "/k");
+        assert_eq!(r.hist[0..3], ["/k", "/j", "/i"], "最新在前、去重");
         std::fs::remove_dir_all(&dir).ok();
     }
 

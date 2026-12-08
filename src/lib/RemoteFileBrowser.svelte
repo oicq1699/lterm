@@ -70,6 +70,8 @@
   const expandedGroups = new SvelteSet<string>();
 
   let workdir = $state('');
+  let workdirHist = $state<string[]>([]);
+  let histOpen = $state(false);
   let gitInfo = $state<GitInfo | null>(null);
   let workdirErr = $state('');
   let workdirChecking = $state(false);
@@ -186,7 +188,6 @@
       ready = true;
     }
   }
-  init();
 
   async function toggle(path: string) {
     if (path === '/') return;
@@ -265,10 +266,11 @@
     expanded.add('/');
     activePath = null;
     await init();
+    if (workdir) await revealDir(workdir);
   }
 
   // ---- 工作目录 / Git ----
-  async function checkWorkdir(dir: string, persist = false) {
+  async function checkWorkdir(dir: string, opts: { persist?: boolean; reveal?: boolean } = {}) {
     workdir = dir;
     workdirErr = '';
     gitInfo = null;
@@ -283,9 +285,15 @@
     } finally {
       if (workdir === dir) workdirChecking = false;
     }
-    if (persist && profileId) {
-      void invoke('set_workdir', { profileId, path: dir }).catch(() => {});
+    if (workdir !== dir) return;
+    if (opts.persist && profileId) {
+      try {
+        await invoke('set_workdir', { profileId, path: dir });
+        workdirHist = [dir, ...workdirHist.filter((p) => p !== dir)].slice(0, 10);
+      } catch { /* 记录失败不影响当前会话 */ }
     }
+    // 与 sftp 目录历史一致：切到工作目录时，文件树也跟着定位过去
+    if (opts.reveal) await revealDir(dir);
   }
 
   function clearWorkdir() {
@@ -293,7 +301,21 @@
     gitInfo = null;
     workdirErr = '';
     workdirChecking = false;
+    histOpen = false;
     if (profileId) void invoke('set_workdir', { profileId, path: null }).catch(() => {});
+  }
+
+  function applyWorkdir(dir: string) {
+    histOpen = false;
+    if (dir === workdir) {
+      void revealDir(dir);
+      return;
+    }
+    void checkWorkdir(dir, { persist: true, reveal: true });
+  }
+
+  function revealWorkdir() {
+    if (workdir) void revealDir(workdir);
   }
 
   function selectedDir(): string | null {
@@ -310,7 +332,8 @@
       workdirErr = '先在左侧选中一个目录或文件';
       return;
     }
-    void checkWorkdir(dir, true);
+    histOpen = false;
+    void checkWorkdir(dir, { persist: true });
   }
 
   function inRepo(p: string): boolean {
@@ -328,11 +351,20 @@
   async function loadSavedWorkdir() {
     if (!profileId) return;
     try {
-      const saved = await invoke<string | null>('get_workdir', { profileId });
-      if (saved) await checkWorkdir(saved);
+      const st = await invoke<{ path: string | null; hist: string[] }>('get_workdir_state', { profileId });
+      workdirHist = st.hist ?? [];
+      if (st.path) {
+        if (!workdirHist.includes(st.path)) workdirHist = [st.path, ...workdirHist].slice(0, 10);
+        await checkWorkdir(st.path, { reveal: true });
+      }
     } catch { /* 没有记录或读取失败时保持未设置 */ }
   }
-  void loadSavedWorkdir();
+
+  async function boot() {
+    await init();
+    await loadSavedWorkdir();
+  }
+  void boot();
 
   // 应用内保存后大小/时间会变，重载文件所在目录让树里的元数据跟上
   async function refreshParentDir(file: string) {
@@ -574,10 +606,14 @@
     <div class="wbar" title="Git 功能以工作目录为范围；目录下有 .git 时自动启用">
       <span class="wlab">工作目录</span>
       {#if workdir}
-        <span class="wpath" title={workdir}>{workdir}</span>
+        <button class="wpath" title={`点击定位到 ${workdir}`} onclick={revealWorkdir}>{workdir}</button>
         <button class="wx" onclick={clearWorkdir} title="清除工作目录" aria-label="清除工作目录">✕</button>
       {:else}
         <span class="wnone">未设置</span>
+      {/if}
+      {#if workdirHist.length}
+        <button class="whbtn" class:on={histOpen} onclick={() => (histOpen = !histOpen)}
+                title="历史工作目录" aria-label="历史工作目录" aria-expanded={histOpen}>▾</button>
       {/if}
       <span class="wspacer"></span>
       <button class="wset" disabled={workdirChecking} onclick={setWorkdirFromSelection}
@@ -589,6 +625,17 @@
       {/if}
     </div>
     {#if workdirErr}<div class="werr">{workdirErr}</div>{/if}
+    {#if histOpen}
+      <button class="whmask" aria-label="关闭历史工作目录" onclick={() => (histOpen = false)}></button>
+      <div class="whist" role="listbox" aria-label="历史工作目录">
+        {#each workdirHist as h (h)}
+          <button class="whitem" class:cur={h === workdir} title={h} onclick={() => applyWorkdir(h)}>
+            <span class="whp">{h}</span>
+            {#if h === workdir}<span class="whcur">当前</span>{/if}
+          </button>
+        {/each}
+      </div>
+    {/if}
     {#if fatal}
       <div class="side-err">
         <div>{fatal}</div>
@@ -790,13 +837,27 @@
   .jumpbtn { padding: 2px 8px; border-radius: 4px; border: 1px solid #444; background: #2a2a2a; color: #8ab4f8; cursor: pointer; font-size: 12px; }
   .jumpbtn:disabled { opacity: .5; cursor: default; }
   .jumperr { padding: 2px 8px; color: #e57373; font-size: 11px; word-break: break-all; }
-  .wbar { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; padding: 4px 6px; border-bottom: 1px solid #2a2a2a; font-size: 11px; }
+  .wbar { position: relative; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; padding: 4px 6px; border-bottom: 1px solid #2a2a2a; font-size: 11px; }
   .wlab { color: #777; flex-shrink: 0; }
-  .wpath { flex: 1 1 90px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #bbb; }
+  .wpath { flex: 1 1 90px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #bbb;
+    background: none; border: none; padding: 0; font: inherit; text-align: left; cursor: pointer; }
+  .wpath:hover { color: #8ab4f8; }
   .wnone { color: #666; flex: 1; }
   .wspacer { flex: 1 0 0; }
   .wx { background: none; border: none; color: #888; cursor: pointer; padding: 0 2px; font-size: 11px; flex-shrink: 0; }
   .wx:hover { color: #e57373; }
+  .whbtn { background: none; border: 1px solid transparent; color: #8ab4f8; cursor: pointer; padding: 0 4px; font-size: 11px; border-radius: 4px; flex-shrink: 0; }
+  .whbtn:hover { background: #232323; }
+  .whbtn.on { background: #233a5c; border-color: #4c8bf5; color: #cfe1ff; }
+  .whmask { position: fixed; inset: 0; z-index: 8; padding: 0; border: none; background: transparent; cursor: default; }
+  .whist { position: absolute; z-index: 9; top: 100%; left: 6px; right: 6px; max-height: 260px; overflow-y: auto;
+    background: #202020; border: 1px solid #3a3a3a; border-radius: 5px; box-shadow: 0 6px 18px rgba(0, 0, 0, .5); padding: 3px; }
+  .whitem { display: flex; align-items: center; gap: 6px; width: 100%; background: none; border: none; color: #ccc;
+    font: inherit; font-size: 11px; text-align: left; padding: 4px 6px; border-radius: 4px; cursor: pointer; }
+  .whitem:hover { background: #2a2a2a; }
+  .whitem.cur { color: #cfe1ff; }
+  .whp { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .whcur { flex-shrink: 0; color: #8ab4f8; font-size: 10px; }
   .wset { background: #232323; border: 1px solid #3a3a3a; color: #bbb; border-radius: 4px; padding: 2px 7px; font-size: 11px; cursor: pointer; flex-shrink: 0; }
   .wset:hover:not(:disabled) { border-color: #8ab4f8; color: #8ab4f8; }
   .wset:disabled { opacity: .5; cursor: default; }

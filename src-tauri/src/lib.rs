@@ -215,7 +215,7 @@ pub fn run() {
             sftp::local_home,
             dirstate::get_dir_state,
             dirstate::set_dir_state,
-            dirstate::get_workdir,
+            dirstate::get_workdir_state,
             dirstate::set_workdir,
             dirstate::note_transfer_dirs,
             dirstate::get_fwd_hist,
