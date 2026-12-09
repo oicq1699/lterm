@@ -1930,7 +1930,11 @@ where
     H: russh::client::Handler + Send + Sync,
 {
     check_rev(rev)?;
-    let args = format!("diff-tree --no-commit-id --name-status -r -M --root {} --", shell_quote(rev));
+    // show --first-parent：合并提交按第一父提交展示改动；根提交也能列出全部新增文件
+    let args = format!(
+        "show --no-color --format= --name-status -M --first-parent {} --",
+        shell_quote(rev)
+    );
     let out = git_exec(handle, root, &args).await?;
     if out.code != 0 {
         let detail = if out.stderr.trim().is_empty() {
@@ -2016,9 +2020,9 @@ where
 {
     check_rev(rev)?;
     let rel = git_rel(root, path)?;
-    // diff-tree --root 能覆盖首个提交；-M 让重命名按一次改动展示
+    // 与改动文件列表保持一致：合并提交按第一父提交比较，根提交直接展示新增
     let args = format!(
-        "diff-tree -p --root --no-color -M --no-commit-id {} -- {}",
+        "show --no-color --format= -p -M --first-parent {} -- {}",
         shell_quote(rev),
         shell_quote(&rel)
     );
