@@ -42,6 +42,11 @@ getrandom = "0.4"
 zeroize = "1"
 portable-pty = "0.9"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# 监听 WebKitWebProcess 崩溃并自动重载文件浏览窗口（白屏兜底/留痕）
+webkit2gtk = "2.0"
+glib = "0.18"
+
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

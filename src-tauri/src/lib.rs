@@ -33,7 +33,7 @@ pub fn portable_data_dir() -> Option<PathBuf> {
 }
 
 /// 数据目录优先级：LTERM_DATA_DIR 环境变量 > exe 同级 data/ > 系统配置目录
-fn resolve_data_dir(app: Option<&tauri::AppHandle>) -> PathBuf {
+pub(crate) fn resolve_data_dir(app: Option<&tauri::AppHandle>) -> PathBuf {
     if let Ok(d) = std::env::var("LTERM_DATA_DIR") {
         return PathBuf::from(d);
     }

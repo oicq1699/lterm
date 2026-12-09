@@ -2823,6 +2823,7 @@ dependencies = [
  "fontdb",
  "fuzzy-matcher",
  "getrandom 0.4.3",
+ "glib",
  "portable-pty",
  "russh",
  "russh-sftp",
@@ -2838,6 +2839,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "uuid",
+ "webkit2gtk",
  "zeroize",
 ]
 

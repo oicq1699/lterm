@@ -2164,13 +2164,46 @@ pub async fn open_files_window(
         "window.__LTERM_FILES__ = {};",
         serde_json::json!({"sid": sid, "profileId": profile_id})
     );
-    tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("files".into()))
+    let win = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("files".into()))
         .title(title)
         .inner_size(1100.0, 760.0)
         .min_inner_size(720.0, 480.0)
         .initialization_script(script)
         .build()
         .map_err(|e| e.to_string())?;
+
+    // WebKitWebProcess 崩溃后窗口只剩白屏：记下原因并自动重载，至少恢复成可用的文件浏览器
+    #[cfg(target_os = "linux")]
+    {
+        use webkit2gtk::WebViewExt;
+        let app2 = app.clone();
+        let win2 = win.clone();
+        let _ = win.with_webview(move |webview| {
+            let view = webview.inner();
+            view.connect_web_process_terminated(move |_, reason| {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let msg = format!("[{secs}] files webview process terminated: {reason:?}\n");
+                eprintln!("{msg}");
+                let dir = crate::resolve_data_dir(Some(&app2));
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("webview-crash.log"))
+                    .and_then(|mut f| {
+                        use std::io::Write;
+                        f.write_all(msg.as_bytes())
+                    });
+                let w = win2.clone();
+                let _ = glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
+                    let _ = w.reload();
+                });
+            });
+        });
+    }
+
     Ok(())
 }
 

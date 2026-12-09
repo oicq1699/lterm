@@ -7,10 +7,14 @@
     root: string;
     branch?: string;
     filePath?: string | null;
+    /** 关闭只隐藏、不卸载：部分 WebKit 在销毁提交详情这棵 DOM 时会崩成白屏 */
+    open: boolean;
+    /** 每次打开递增，用来重新读取日志并重置状态 */
+    openSeq: number;
     onClose: () => void;
     onOpenFile?: (path: string) => void;
   };
-  let { sid, root, branch = '', filePath = null, onClose, onOpenFile }: Props = $props();
+  let { sid, root, branch = '', filePath = null, open, openSeq, onClose, onOpenFile }: Props = $props();
 
   // 部分 WebView 在列表项获得焦点或原生 tooltip 刚消失时会丢掉随后的 click；
   // 关闭同时挂 pointerdown，不把能否关窗押在 click 是否送达上。
@@ -258,13 +262,34 @@
     diffSeq++;
   }
 
-  void loadLog();
+  function resetForOpen() {
+    scope = filePath ? 'file' : 'repo';
+    follow = true;
+    commits = [];
+    exhausted = false;
+    error = '';
+    selected = [];
+    logSeq++;
+    resetDetail();
+    void loadLog();
+  }
+
+  let lastOpenSeq = -1;
+  $effect(() => {
+    const n = openSeq;
+    if (!open || n === lastOpenSeq) return;
+    lastOpenSeq = n;
+    resetForOpen();
+  });
 </script>
 
-<svelte:window onkeydown={(e) => { if (e.key === 'Escape') { e.preventDefault(); onClose(); } }} />
+<svelte:window onkeydown={(e) => {
+  if (open && e.key === 'Escape') { e.preventDefault(); onClose(); }
+}} />
 
-<button class="gmask" aria-label="关闭 Git 记录" onpointerdown={closeOnPointer} onclick={onClose}></button>
-<div class="gdlg" role="dialog" aria-modal="true" aria-label="Git 记录">
+<button class="gmask" class:hidden={!open} inert={!open} aria-hidden={!open}
+        aria-label="关闭 Git 记录" onpointerdown={closeOnPointer} onclick={onClose}></button>
+<div class="gdlg" class:hidden={!open} inert={!open} role="dialog" aria-modal="true" aria-label="Git 记录">
   <header class="ghead">
     <div class="gtitle">
       <span class="gname">Git 记录</span>
@@ -403,6 +428,8 @@
 
 <style>
   .gmask { position: fixed; inset: 0; z-index: 120; padding: 0; border: none; background: rgba(0, 0, 0, .55); cursor: default; }
+  /* 关闭时只做透明隐藏：销毁详情 DOM 在部分 WebKit 上会导致窗口白屏 */
+  .gmask.hidden, .gdlg.hidden { opacity: 0; pointer-events: none; }
   .gdlg { position: fixed; z-index: 121; left: 50%; top: 6vh; transform: translateX(-50%); width: 1080px; max-width: 95vw; height: 80vh;
     display: flex; flex-direction: column; background: #1d1d1d; border: 1px solid #3a3a3a; border-radius: 8px;
     box-shadow: 0 12px 36px rgba(0, 0, 0, .6); overflow: hidden; }

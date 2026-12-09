@@ -77,6 +77,10 @@
   let workdirChecking = $state(false);
   let gitOpen = $state(false);
   let gitFile = $state<string | null>(null);
+  let gitMounted = $state(false);
+  let gitRoot = $state('');
+  let gitBranch = $state('');
+  let gitOpenSeq = $state(0);
 
   const hitGroups = $derived.by(() => {
     const map = new Map<string, { path: string; name: string; size: number; hits: SearchHit[] }>();
@@ -344,6 +348,10 @@
 
   function openGit(file: string | null = null) {
     if (!gitInfo?.is_repo) return;
+    gitRoot = gitInfo.root;
+    gitBranch = gitInfo.branch;
+    gitMounted = true;
+    gitOpenSeq++;
     gitFile = file;
     gitOpen = true;
   }
@@ -816,8 +824,9 @@
     </div>
   {/if}
 
-  {#if gitOpen && gitInfo?.is_repo}
-    <GitPanel sid={sid} root={gitInfo.root} branch={gitInfo.branch} filePath={gitFile}
+  {#if gitMounted}
+    <GitPanel sid={sid} root={gitRoot} branch={gitBranch} filePath={gitFile}
+              open={gitOpen} openSeq={gitOpenSeq}
               onClose={() => (gitOpen = false)}
               onOpenFile={(p) => { gitOpen = false; openFile(p, p.split('/').pop() || p); }} />
   {/if}
