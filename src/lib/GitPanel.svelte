@@ -25,8 +25,8 @@
   }
 
   type Commit = {
-    hash: string; short: string; author: string; email: string;
-    time: number; subject: string; message: string;
+    hash: string; short: string; parents: string[]; author: string; email: string;
+    time: number; subject: string; refs: string[]; message: string;
   };
   type FileChange = { status: string; path: string; old_path: string | null };
   type CommitFiles = { files: FileChange[]; truncated: boolean };
@@ -59,6 +59,109 @@
   let diffLoading = $state(false);
   let diffError = $state('');
   let diffSeq = 0;
+
+  let maximized = $state(false);
+
+  // ---- 提交图：按 --all 的拓扑顺序给每条历史分 lane，渲染分叉/合并 ----
+  const LANE_W = 14;
+  const ROW_H = 50;
+  const LANE_COLORS = ['#4c8bf5', '#4fd6be', '#e6a23c', '#c8a6f0', '#f0a0a0', '#9fe0a8', '#8ab4f8', '#e6c07b', '#7cc47f', '#d2a8ff'];
+  const laneColor = (i: number) => LANE_COLORS[i % LANE_COLORS.length];
+
+  type GraphPath = { d: string; color: string };
+  type GraphRow = { nodeX: number; nodeColor: string; paths: GraphPath[] };
+
+  const graph = $derived.by(() => {
+    const rows: GraphRow[] = [];
+    // 每个 lane 等待的提交 hash；null 表示空闲
+    let lanes: (string | null)[] = [];
+    let maxLanes = 1;
+    const col = (i: number) => i * LANE_W + LANE_W / 2;
+    const half = ROW_H / 2;
+
+    for (const c of commits) {
+      let nodeLane = lanes.indexOf(c.hash);
+      if (nodeLane < 0) {
+        const free = lanes.indexOf(null);
+        if (free >= 0) {
+          lanes[free] = c.hash;
+          nodeLane = free;
+        } else {
+          lanes.push(c.hash);
+          nodeLane = lanes.length - 1;
+        }
+      }
+      const before = lanes.slice();
+      // 本提交可能占用多个 lane（两条历史在这里汇合），全部清空后由父提交接管
+      lanes = lanes.map((h) => (h === c.hash ? null : h));
+
+      const parentLanes: number[] = [];
+      for (let pi = 0; pi < c.parents.length; pi++) {
+        const p = c.parents[pi];
+        let lane = lanes.indexOf(p);
+        if (lane < 0 && pi === 0) {
+          lane = nodeLane;
+          lanes[lane] = p;
+        } else if (lane < 0) {
+          const free = lanes.indexOf(null);
+          if (free >= 0) {
+            lanes[free] = p;
+            lane = free;
+          } else {
+            lanes.push(p);
+            lane = lanes.length - 1;
+          }
+        }
+        parentLanes.push(lane);
+      }
+      while (lanes.length && lanes[lanes.length - 1] === null) lanes.pop();
+      maxLanes = Math.max(maxLanes, before.length, lanes.length, nodeLane + 1);
+
+      const nodeX = col(nodeLane);
+      const paths: GraphPath[] = [];
+      // 上半：等待中的 lane 从顶部下行到中点；多个 lane 都等本提交时向节点收拢
+      for (let i = 0; i < before.length; i++) {
+        const h = before[i];
+        if (!h) continue;
+        const x = col(i);
+        if (h === c.hash && i !== nodeLane) {
+          paths.push({ d: `M${x} 0 L${x} ${half - 8} Q${x} ${half - 2} ${nodeX} ${half}`, color: laneColor(i) });
+        } else {
+          paths.push({ d: `M${x} 0 L${x} ${half}`, color: laneColor(i) });
+        }
+      }
+      // 下半：原本就存在的 lane 继续向下
+      for (let i = 0; i < lanes.length; i++) {
+        if (!lanes[i]) continue;
+        if (before[i] || i === nodeLane) {
+          const x = col(i);
+          paths.push({ d: `M${x} ${half} L${x} ${ROW_H}`, color: laneColor(i) });
+        }
+      }
+      // 除第一父提交外，其余父提交从节点拉一条曲线到目标 lane
+      for (const lane of parentLanes) {
+        if (lane === nodeLane) continue;
+        const x = col(lane);
+        paths.push({ d: `M${nodeX} ${half} Q${nodeX} ${half + 10} ${x} ${ROW_H}`, color: laneColor(lane) });
+      }
+      rows.push({ nodeX, nodeColor: laneColor(nodeLane), paths });
+    }
+    return { rows, width: maxLanes * LANE_W + 8 };
+  });
+
+  type RefChip = { label: string; kind: 'head' | 'branch' | 'remote' | 'tag' };
+  function refChips(refs: string[]): RefChip[] {
+    const out: RefChip[] = [];
+    for (const r of refs) {
+      if (r.startsWith('tag: ')) out.push({ label: r.slice(5), kind: 'tag' });
+      else if (r.startsWith('HEAD -> ')) out.push({ label: r.slice(8), kind: 'head' });
+      else if (r === 'HEAD') out.push({ label: 'HEAD', kind: 'head' });
+      else if (r.includes('HEAD -> ')) out.push({ label: r.split('HEAD -> ')[1], kind: 'remote' });
+      else if (r.includes('/')) out.push({ label: r, kind: 'remote' });
+      else out.push({ label: r, kind: 'branch' });
+    }
+    return out;
+  }
 
   const trimRoot = $derived(root.replace(/\/+$/, '') || '/');
 
@@ -183,9 +286,9 @@
     return commits.findIndex((c) => c.hash === hash);
   }
 
-  function prevOf(c: Commit): Commit | null {
-    const i = idxOf(c.hash);
-    return i >= 0 && i + 1 < commits.length ? commits[i + 1] : null;
+  // 日志按所有分支混排，「上一版」必须取第一父提交，不能按列表下一行
+  function prevHash(c: Commit): string | null {
+    return c.parents[0] ?? null;
   }
 
   async function showDiff(load: () => Promise<DiffOut>, title: string) {
@@ -214,11 +317,11 @@
   }
 
   function comparePrev(c: Commit) {
-    const prev = prevOf(c);
+    const prev = prevHash(c);
     if (!prev || !filePath) return;
     void showDiff(
-      () => invoke<DiffOut>('sftp_git_diff', { sid, root: trimRoot, from: prev.hash, to: c.hash, path: filePath }),
-      `${prev.short} → ${c.short} · ${rel(filePath)}`,
+      () => invoke<DiffOut>('sftp_git_diff', { sid, root: trimRoot, from: prev, to: c.hash, path: filePath }),
+      `${prev.slice(0, 7)} → ${c.short} · ${rel(filePath)}`,
     );
   }
 
@@ -289,7 +392,7 @@
 
 <button class="gmask" class:hidden={!open} inert={!open} aria-hidden={!open}
         aria-label="关闭 Git 记录" onpointerdown={closeOnPointer} onclick={onClose}></button>
-<div class="gdlg" class:hidden={!open} inert={!open} role="dialog" aria-modal="true" aria-label="Git 记录">
+<div class="gdlg" class:hidden={!open} class:maximized={maximized} inert={!open} role="dialog" aria-modal="true" aria-label="Git 记录">
   <header class="ghead">
     <div class="gtitle">
       <span class="gname">Git 记录</span>
@@ -297,6 +400,10 @@
     </div>
     {#if branch}<span class="gbranch" title="当前分支">⎇ {branch}</span>{/if}
     <span class="gspacer"></span>
+    <button class="gmax" type="button" onpointerdown={(e) => e.preventDefault()}
+            onclick={() => (maximized = !maximized)}
+            aria-label={maximized ? '还原窗口' : '最大化'}
+            title={maximized ? '还原窗口' : '最大化'}>{maximized ? '⤡' : '⤢'}</button>
     <button class="gx" type="button" onpointerdown={closeOnPointer} onclick={onClose} aria-label="关闭">✕</button>
   </header>
 
@@ -324,7 +431,7 @@
       {:else if !commits.length}
         <div class="gmsg">{scope === 'file' ? '该文件还没有提交记录' : '仓库还没有提交记录'}</div>
       {:else}
-        {#each commits as c (c.hash)}
+        {#each commits as c, i (c.hash)}
           <div class="gc" class:active={detailCommit?.hash === c.hash} role="button" tabindex="0"
                onclick={() => void selectCommit(c)}
                onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void selectCommit(c); } }}>
@@ -334,8 +441,20 @@
                      onclick={(e) => e.stopPropagation()}
                      onchange={() => toggleSelect(c)} />
             {/if}
+            <svg class="graph" width={graph.width} height={ROW_H} aria-hidden="true">
+              {#each graph.rows[i]?.paths ?? [] as p}
+                <path d={p.d} stroke={p.color} />
+              {/each}
+              <circle cx={graph.rows[i]?.nodeX ?? 0} cy={ROW_H / 2} r="4.5"
+                      fill={graph.rows[i]?.nodeColor ?? '#888'} stroke="#101010" stroke-width="1.5" />
+            </svg>
             <div class="gcmain">
-              <div class="gcsubj" title={c.subject}>{c.subject || '（无提交信息）'}</div>
+              <div class="gcsubj" title={c.subject}>
+                {#each refChips(c.refs) as r}
+                  <span class="ref {r.kind}">{r.label}</span>
+                {/each}
+                <span class="subj">{c.subject || '（无提交信息）'}</span>
+              </div>
               <div class="gcmeta">
                 <span class="ghash">{c.short}</span>
                 <span class="gwho">{c.author}</span>
@@ -359,7 +478,7 @@
             <button class="primary" onclick={compareSelected}>比较所选两个版本</button>
           {:else if detailCommit}
             <button class="primary" onclick={() => compareWorking(detailCommit!)}>与工作区比较</button>
-            <button disabled={!prevOf(detailCommit)} onclick={() => comparePrev(detailCommit!)}>与上一版比较</button>
+            <button disabled={!prevHash(detailCommit)} onclick={() => comparePrev(detailCommit!)}>与上一版比较</button>
           {:else}
             <span class="ghint2">点选提交可与工作区/上一版比较；勾选两个提交可直接比较</span>
           {/if}
@@ -433,6 +552,8 @@
   .gdlg { position: fixed; z-index: 121; left: 50%; top: 6vh; transform: translateX(-50%); width: 1080px; max-width: 95vw; height: 80vh;
     display: flex; flex-direction: column; background: #1d1d1d; border: 1px solid #3a3a3a; border-radius: 8px;
     box-shadow: 0 12px 36px rgba(0, 0, 0, .6); overflow: hidden; }
+  .gdlg.maximized { left: 0; top: 0; width: 100vw; height: 100vh; max-width: none; transform: none; border-radius: 0; border: none; }
+  .gdlg.maximized .glist { width: 560px; }
   .ghead { position: relative; z-index: 2; display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid #2a2a2a; flex-shrink: 0; }
   .gtitle { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
   .gname { color: #eee; font-weight: 600; }
@@ -441,6 +562,8 @@
   .gspacer { flex: 1; }
   .gx { background: none; border: none; color: #999; cursor: pointer; font-size: 14px; }
   .gx:hover { color: #fff; }
+  .gmax { background: none; border: none; color: #999; cursor: pointer; font-size: 15px; padding: 0 4px; line-height: 1; }
+  .gmax:hover { color: #cfe1ff; }
   .gtabs { position: relative; z-index: 2; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-bottom: 1px solid #2a2a2a; flex-shrink: 0; }
   .gtabs > button { background: none; border: 1px solid transparent; color: #999; border-radius: 5px; padding: 3px 10px; font-size: 12.5px; cursor: pointer; }
   .gtabs > button:hover:not(:disabled) { color: #cfe1ff; }
@@ -452,14 +575,23 @@
   .gx2 { background: #232323; border: 1px solid #3a3a3a; color: #bbb; border-radius: 5px; padding: 3px 10px; font-size: 12px; cursor: pointer; flex-shrink: 0; }
   .gx2:hover { border-color: #8ab4f8; color: #8ab4f8; }
   .gbody { flex: 1; min-height: 0; display: flex; overflow: hidden; }
-  .glist { width: 400px; flex-shrink: 0; border-right: 1px solid #2a2a2a; overflow-y: auto; padding: 0 4px 8px; }
-  .gc { display: flex; align-items: flex-start; gap: 6px; padding: 7px 8px; border-radius: 5px; cursor: pointer; }
+  .glist { width: 480px; flex-shrink: 0; border-right: 1px solid #2a2a2a; overflow-y: auto; padding: 0 4px 8px; }
+  .gc { display: flex; align-items: center; gap: 6px; height: 50px; box-sizing: border-box; padding: 4px 8px; border-radius: 5px; cursor: pointer; }
   .gc:hover { background: #262626; }
   .gc.active { background: #22304a; }
-  .gck { margin-top: 3px; flex-shrink: 0; cursor: pointer; }
+  .gck { flex-shrink: 0; cursor: pointer; }
+  .graph { flex-shrink: 0; display: block; margin-right: 2px; }
+  .graph path { fill: none; stroke-width: 1.8; stroke-linecap: round; }
   .gcmain { min-width: 0; flex: 1; }
-  .gcsubj { color: #ddd; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .gcsubj { display: flex; align-items: center; gap: 5px; min-width: 0; color: #ddd; font-size: 12.5px; }
   .gc.active .gcsubj { color: #eef4ff; }
+  .subj { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ref { flex-shrink: 0; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 10.5px; line-height: 15px; padding: 0 5px; border-radius: 8px; border: 1px solid transparent; }
+  .ref.head { background: #17463f; border-color: #2d7a6c; color: #7fe6d3; }
+  .ref.branch { background: #233a5c; border-color: #3d6394; color: #a9c8f5; }
+  .ref.remote { background: #2c2c2c; border-color: #454545; color: #b8b8b8; }
+  .ref.tag { background: #4a3a17; border-color: #7a5f24; color: #e6c07b; }
   .gcmeta { display: flex; align-items: center; gap: 8px; margin-top: 2px; color: #777; font-size: 11px; }
   .ghash { color: #8ab4f8; font-family: ui-monospace, monospace; }
   .gwho { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px; }

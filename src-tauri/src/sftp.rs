@@ -73,11 +73,15 @@ pub struct GitRepoInfo {
 pub struct GitCommit {
     pub hash: String,
     pub short: String,
+    /// 父提交 hash（首个是第一父提交），用于前端画分叉图
+    pub parents: Vec<String>,
     pub author: String,
     pub email: String,
     /// unix 秒
     pub time: u64,
     pub subject: String,
+    /// `%D` 的引用装饰，如 "HEAD -> master"、"tag: v1.0"、"origin/master"
+    pub refs: Vec<String>,
     /// 提交完整信息（含正文）
     pub message: String,
 }
@@ -1845,7 +1849,7 @@ where
 {
     let limit = limit.clamp(1, 300);
     let mut args = format!(
-        "log --no-color --format=%H%x1f%h%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%B%x1e --max-count={limit}"
+        "log --branches --tags --remotes HEAD --topo-order --no-color --format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%D%x1f%B%x1e --max-count={limit}"
     );
     if skip > 0 {
         args.push_str(&format!(" --skip={skip}"));
@@ -1877,24 +1881,40 @@ fn parse_git_log(data: &[u8]) -> Vec<GitCommit> {
         if rec.is_empty() {
             continue;
         }
-        let mut f = rec.splitn(7, '\x1f');
+        let mut f = rec.splitn(9, '\x1f');
         let hash = f.next().unwrap_or("").trim();
         if hash.is_empty() {
             continue;
         }
         let short = f.next().unwrap_or("").trim().to_string();
+        let parents = f
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
         let author = f.next().unwrap_or("").trim().to_string();
         let email = f.next().unwrap_or("").trim().to_string();
         let time = f.next().unwrap_or("").trim().parse::<u64>().unwrap_or(0);
         let subject = f.next().unwrap_or("").trim().to_string();
+        let refs = f
+            .next()
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
         let message = f.next().unwrap_or("").trim_end().to_string();
         out.push(GitCommit {
             hash: hash.to_string(),
             short,
+            parents,
             author,
             email,
             time,
             subject,
+            refs,
             message,
         });
     }
@@ -3233,17 +3253,21 @@ mod tests {
 
     #[test]
     fn parses_git_log_with_unit_separators() {
-        let data = b"abc123\x1fabc\x1fAnn\x1fa@b.c\x1f1700000000\x1ffix it\x1ffix it\n\nbody line\n\x1e\
-                     def456\x1fdef\x1fBob\x1fb@b.c\x1f1700000100\x1fadd thing\x1fadd thing\n\x1e";
+        let data = b"abc123\x1fabc\x1fdef456 ghi789\x1fAnn\x1fa@b.c\x1f1700000000\x1ffix it\x1fHEAD -> master, tag: v1.0\x1ffix it\n\nbody line\n\x1e\
+                     def456\x1fdef\x1f\x1fBob\x1fb@b.c\x1f1700000100\x1fadd thing\x1f\x1fadd thing\n\x1e";
         let commits = parse_git_log(data);
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].hash, "abc123");
         assert_eq!(commits[0].short, "abc");
+        assert_eq!(commits[0].parents, vec!["def456", "ghi789"]);
         assert_eq!(commits[0].author, "Ann");
         assert_eq!(commits[0].time, 1_700_000_000);
         assert_eq!(commits[0].subject, "fix it");
+        assert_eq!(commits[0].refs, vec!["HEAD -> master", "tag: v1.0"]);
         assert_eq!(commits[0].message, "fix it\n\nbody line");
         assert_eq!(commits[1].subject, "add thing");
+        assert!(commits[1].parents.is_empty());
+        assert!(commits[1].refs.is_empty());
     }
 
     #[test]
