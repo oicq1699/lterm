@@ -1051,6 +1051,10 @@
         {/each}
       </div>
     {/if}
+    <div class="pathbar" title={activePath ?? ''}>
+      {#if selectedPaths.size > 1}<span class="pbcount">已选 {selectedPaths.size} 项</span>{/if}
+      <span class="pbpath">{activePath ?? '未选择'}</span>
+    </div>
   </aside>
   <div class="vsplit" role="separator" aria-orientation="vertical" title="拖动调整宽度"
        onpointerdown={startSideResize}></div>
@@ -1290,6 +1294,10 @@
   .side-err { padding: 14px; color: #e57373; display: flex; flex-direction: column; gap: 10px; }
   .side-err button { align-self: flex-start; background: #232323; border: 1px solid #3a3a3a; color: #ccc; border-radius: 5px; padding: 3px 10px; cursor: pointer; }
   .tree { flex: 1; overflow: auto; padding: 4px 0 12px; }
+  .pathbar { flex-shrink: 0; display: flex; align-items: center; gap: 8px; min-height: 26px; padding: 4px 8px;
+    border-top: 1px solid #2a2a2a; background: #141414; color: #8a8a8a; font-size: 11.5px; }
+  .pbcount { flex-shrink: 0; color: #8ab4f8; }
+  .pbpath { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
   .row { display: flex; align-items: center; gap: 4px; width: max-content; min-width: calc(100% - 8px); margin: 0 4px; padding: 2px 6px; box-sizing: border-box;
     background: none; border: none; color: #ccc; font: inherit; text-align: left; cursor: pointer; border-radius: 4px; white-space: nowrap; }
   .row:hover { background: #232323; }
