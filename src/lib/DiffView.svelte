@@ -1,33 +1,72 @@
 <script lang="ts">
-  type Props = { text: string };
-  let { text }: Props = $props();
+  import { EditorState } from '@codemirror/state';
+  import { HighlightStyle, ensureSyntaxTree, syntaxTree, type Language } from '@codemirror/language';
+  import { tags, highlightTree } from '@lezer/highlight';
+  import { languageDescFor } from './cmLanguage';
 
-  type Cell = { no: number | null; text: string; kind: 'ctx' | 'add' | 'del' | 'empty' };
+  type Props = { text: string; path?: string };
+  let { text, path = '' }: Props = $props();
+
+  type Cell = {
+    no: number | null; text: string; kind: 'ctx' | 'add' | 'del' | 'empty';
+    /** 在左侧/右侧完整文件中的行号（0 起），用于取高亮 token */
+    li: number | null;
+    ri: number | null;
+  };
   type Row =
     | { kind: 'meta'; text: string }
     | { kind: 'hunk'; text: string }
     | { kind: 'pair'; left: Cell; right: Cell };
 
   const MAX_ROWS = 8000;
+  // 高亮有成本：超大文件/超长内容直接退回纯文本，保证大 diff 不卡死
+  const HL_MAX_LINES = 4000;
+  const HL_MAX_CHARS = 400_000;
+
+  const highlightStyle = HighlightStyle.define([
+    { tag: [tags.keyword, tags.controlKeyword, tags.moduleKeyword, tags.definitionKeyword, tags.operatorKeyword], class: 'tok-kw' },
+    { tag: [tags.name, tags.variableName, tags.self, tags.macroName, tags.labelName, tags.constant(tags.name), tags.standard(tags.name), tags.local(tags.name)], class: 'tok-var' },
+    { tag: [tags.propertyName, tags.attributeName, tags.attributeValue], class: 'tok-prop' },
+    { tag: [tags.function(tags.variableName), tags.function(tags.propertyName)], class: 'tok-fn' },
+    { tag: [tags.typeName, tags.className, tags.namespace], class: 'tok-type' },
+    { tag: [tags.number, tags.integer, tags.float, tags.bool, tags.null, tags.atom, tags.unit, tags.color], class: 'tok-num' },
+    { tag: [tags.string, tags.docString, tags.character, tags.special(tags.string)], class: 'tok-str' },
+    { tag: [tags.regexp, tags.escape], class: 'tok-re' },
+    { tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment], class: 'tok-comment' },
+    { tag: [tags.operator, tags.derefOperator, tags.arithmeticOperator, tags.logicOperator, tags.bitwiseOperator, tags.compareOperator, tags.updateOperator, tags.definitionOperator, tags.typeOperator, tags.controlOperator], class: 'tok-op' },
+    { tag: [tags.punctuation, tags.separator, tags.bracket, tags.angleBracket, tags.squareBracket, tags.paren, tags.brace], class: 'tok-punc' },
+    { tag: [tags.meta, tags.documentMeta, tags.annotation, tags.processingInstruction], class: 'tok-meta' },
+    { tag: [tags.tagName], class: 'tok-tag' },
+    { tag: [tags.heading, tags.heading1, tags.heading2, tags.heading3, tags.heading4, tags.heading5, tags.heading6], class: 'tok-heading' },
+    { tag: [tags.strong], class: 'tok-strong' },
+    { tag: [tags.emphasis], class: 'tok-em' },
+    { tag: [tags.link, tags.url], class: 'tok-link' },
+    { tag: [tags.invalid], class: 'tok-invalid' },
+  ]);
+
+  type Token = { text: string; cls: string };
+  type HlLine = { tokens: Token[] };
+  let hl = $state<{ left: HlLine[]; right: HlLine[] } | null>(null);
+  let hlSeq = 0;
 
   // 把 unified diff 拆成左右两栏：连续的删除/新增按位置配对，多出来的行另一侧留空。
+  // 同时把两侧内容还原成完整文件文本，后面按行对齐语法高亮。
   const parsed = $derived.by(() => {
     const out: Row[] = [];
     const raw = text.split('\n');
+    const leftLines: string[] = [];
+    const rightLines: string[] = [];
     let oldNo = 0;
     let newNo = 0;
     let inHunk = false;
     let cut = false;
     let dels: Cell[] = [];
     let adds: Cell[] = [];
+    const empty = (): Cell => ({ no: null, text: '', kind: 'empty', li: null, ri: null });
     const flush = () => {
       const n = Math.max(dels.length, adds.length);
       for (let i = 0; i < n; i++) {
-        out.push({
-          kind: 'pair',
-          left: dels[i] ?? { no: null, text: '', kind: 'empty' },
-          right: adds[i] ?? { no: null, text: '', kind: 'empty' },
-        });
+        out.push({ kind: 'pair', left: dels[i] ?? empty(), right: adds[i] ?? empty() });
       }
       dels = [];
       adds = [];
@@ -70,20 +109,30 @@
         continue;
       }
       if (l.startsWith('-')) {
-        dels.push({ no: oldNo++, text: l.slice(1), kind: 'del' });
+        const lineText = l.slice(1);
+        const li = leftLines.length;
+        leftLines.push(lineText);
+        dels.push({ no: oldNo++, text: lineText, kind: 'del', li, ri: null });
         continue;
       }
       if (l.startsWith('+')) {
-        adds.push({ no: newNo++, text: l.slice(1), kind: 'add' });
+        const lineText = l.slice(1);
+        const ri = rightLines.length;
+        rightLines.push(lineText);
+        adds.push({ no: newNo++, text: lineText, kind: 'add', li: null, ri });
         continue;
       }
       if (l.startsWith(' ')) {
         flush();
         const lineText = l.slice(1);
+        const li = leftLines.length;
+        const ri = rightLines.length;
+        leftLines.push(lineText);
+        rightLines.push(lineText);
         out.push({
           kind: 'pair',
-          left: { no: oldNo++, text: lineText, kind: 'ctx' },
-          right: { no: newNo++, text: lineText, kind: 'ctx' },
+          left: { no: oldNo++, text: lineText, kind: 'ctx', li, ri },
+          right: { no: newNo++, text: lineText, kind: 'ctx', li, ri },
         });
         continue;
       }
@@ -92,7 +141,72 @@
       out.push({ kind: 'meta', text: l });
     }
     flush();
-    return { rows: out, cut };
+    return {
+      rows: out,
+      cut,
+      leftText: leftLines.join('\n'),
+      rightText: rightLines.join('\n'),
+      lineCount: Math.max(leftLines.length, rightLines.length),
+    };
+  });
+
+  function highlightSide(source: string, lang: Language): HlLine[] {
+    const state = EditorState.create({ doc: source, extensions: [lang] });
+    const tree = ensureSyntaxTree(state, source.length, 300) ?? syntaxTree(state);
+    const lines = source.split('\n');
+    const starts: number[] = [];
+    let off = 0;
+    for (const line of lines) {
+      starts.push(off);
+      off += line.length + 1;
+    }
+    const ranges: { from: number; to: number; cls: string }[][] = lines.map(() => []);
+    highlightTree(tree, highlightStyle, (from, to, classes) => {
+      let li = state.doc.lineAt(from).number - 1;
+      while (li >= 0 && li < lines.length) {
+        const ls = starts[li];
+        const le = ls + lines[li].length;
+        if (ls >= to) break;
+        const a = Math.max(from, ls) - ls;
+        const b = Math.min(to, le) - ls;
+        if (b > a) ranges[li].push({ from: a, to: b, cls: classes });
+        if (le >= to) break;
+        li++;
+      }
+    });
+    return lines.map((line, i) => {
+      const tokens: Token[] = [];
+      let pos = 0;
+      for (const r of ranges[i].sort((x, y) => x.from - y.from)) {
+        if (r.from > pos) tokens.push({ text: line.slice(pos, r.from), cls: '' });
+        tokens.push({ text: line.slice(r.from, r.to), cls: r.cls });
+        pos = Math.max(pos, r.to);
+      }
+      if (pos < line.length) tokens.push({ text: line.slice(pos), cls: '' });
+      if (!tokens.length) tokens.push({ text: line, cls: '' });
+      return { tokens };
+    });
+  }
+
+  $effect(() => {
+    const p = path;
+    const data = parsed;
+    const my = ++hlSeq;
+    hl = null;
+    if (!p || data.lineCount === 0) return;
+    if (data.lineCount > HL_MAX_LINES || data.leftText.length > HL_MAX_CHARS || data.rightText.length > HL_MAX_CHARS) return;
+    const desc = languageDescFor(p);
+    if (!desc) return;
+    (async () => {
+      try {
+        const support = await desc.load();
+        const left = highlightSide(data.leftText, support.language);
+        const right = highlightSide(data.rightText, support.language);
+        if (my === hlSeq) hl = { left, right };
+      } catch {
+        // 语言包加载/解析失败就保持纯文本，不影响比较功能
+      }
+    })();
   });
 </script>
 
@@ -114,11 +228,21 @@
           <div class="pair">
             <div class="side {r.left.kind}">
               <span class="no">{r.left.no ?? ''}</span>
-              <span class="tx">{r.left.text || ' '}</span>
+              <span class="tx">
+                {#if r.left.text === ''}{' '}
+                {:else if r.left.li != null && hl?.left[r.left.li]}
+                  {#each hl.left[r.left.li].tokens as t}<span class={t.cls}>{t.text}</span>{/each}
+                {:else}{r.left.text}{/if}
+              </span>
             </div>
             <div class="side {r.right.kind}">
               <span class="no">{r.right.no ?? ''}</span>
-              <span class="tx">{r.right.text || ' '}</span>
+              <span class="tx">
+                {#if r.right.text === ''}{' '}
+                {:else if r.right.ri != null && hl?.right[r.right.ri]}
+                  {#each hl.right[r.right.ri].tokens as t}<span class={t.cls}>{t.text}</span>{/each}
+                {:else}{r.right.text}{/if}
+              </span>
             </div>
           </div>
         {/if}
@@ -153,4 +277,23 @@
   .meta { padding: 2px 10px; color: #7f7f7f; white-space: pre-wrap; overflow-wrap: anywhere; }
   .empty { padding: 24px; color: #888; text-align: center; }
   .cut { padding: 8px 14px; color: #e6a23c; font-size: 12px; }
+
+  :global(.tok-kw) { color: #c678dd; }
+  :global(.tok-var) { color: #e06c75; }
+  :global(.tok-prop) { color: #e06c75; }
+  :global(.tok-fn) { color: #61afef; }
+  :global(.tok-type) { color: #e5c07b; }
+  :global(.tok-num) { color: #d19a66; }
+  :global(.tok-str) { color: #98c379; }
+  :global(.tok-re) { color: #56b6c2; }
+  :global(.tok-comment) { color: #7f848e; font-style: italic; }
+  :global(.tok-op) { color: #abb2bf; }
+  :global(.tok-punc) { color: #abb2bf; }
+  :global(.tok-meta) { color: #7f848e; }
+  :global(.tok-tag) { color: #e06c75; }
+  :global(.tok-heading) { color: #e06c75; font-weight: 600; }
+  :global(.tok-strong) { font-weight: 700; }
+  :global(.tok-em) { font-style: italic; }
+  :global(.tok-link) { color: #61afef; text-decoration: underline; }
+  :global(.tok-invalid) { color: #e06c75; text-decoration: underline wavy; }
 </style>

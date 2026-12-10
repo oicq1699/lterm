@@ -58,6 +58,7 @@
 
   let diff = $state<DiffOut | null>(null);
   let diffTitle = $state('');
+  let diffPath = $state('');
   let diffLoading = $state(false);
   let diffError = $state('');
   let diffSeq = 0;
@@ -353,11 +354,13 @@
         await showDiff(
           () => invoke<DiffOut>('sftp_git_diff', { sid, root: trimRoot, from: prev, to: c.hash, path: filePath }),
           `${prev.slice(0, 7)} → ${c.short} · ${rel(filePath)}`,
+          filePath,
         );
       } else {
         await showDiff(
           () => invoke<DiffOut>('sftp_git_commit_diff', { sid, root: trimRoot, rev: c.hash, path: filePath }),
           `${c.short} · ${rel(filePath)}（首个版本）`,
+          filePath,
         );
       }
       return;
@@ -397,12 +400,13 @@
     return c.parents[0] ?? null;
   }
 
-  async function showDiff(load: () => Promise<DiffOut>, title: string) {
+  async function showDiff(load: () => Promise<DiffOut>, title: string, path = '') {
     const my = ++diffSeq;
     diffLoading = true;
     diffError = '';
     diff = null;
     diffTitle = title;
+    diffPath = path;
     try {
       const out = await load();
       if (my !== diffSeq) return;
@@ -419,6 +423,7 @@
     void showDiff(
       () => invoke<DiffOut>('sftp_git_diff', { sid, root: trimRoot, from: c.hash, to: null, path: filePath }),
       `${c.short} → 工作区 · ${rel(filePath)}`,
+      filePath,
     );
   }
 
@@ -428,6 +433,7 @@
     void showDiff(
       () => invoke<DiffOut>('sftp_git_diff', { sid, root: trimRoot, from: prev, to: c.hash, path: filePath }),
       `${prev.slice(0, 7)} → ${c.short} · ${rel(filePath)}`,
+      filePath,
     );
   }
 
@@ -440,6 +446,7 @@
     void showDiff(
       () => invoke<DiffOut>('sftp_git_diff', { sid, root: trimRoot, from: older.hash, to: newer.hash, path: filePath }),
       `${older.short} → ${newer.short} · ${rel(filePath)}`,
+      filePath,
     );
   }
 
@@ -449,6 +456,7 @@
     void showDiff(
       () => invoke<DiffOut>('sftp_git_commit_diff', { sid, root: trimRoot, rev: detailCommit!.hash, path: abs }),
       `${detailCommit.short} · ${f.path}（与父提交比较）`,
+      abs,
     );
   }
 
@@ -626,7 +634,7 @@
               <button class="dback" onclick={closeDiff}>返回提交详情</button>
             {/if}
           </div>
-          <DiffView text={diff.text} />
+          <DiffView text={diff.text} path={diffPath} />
         {:else if detailCommit && scope === 'repo'}
           <div class="det">
             <div class="dsubj">{detailCommit.subject || '（无提交信息）'}</div>
