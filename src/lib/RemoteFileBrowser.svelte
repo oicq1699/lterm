@@ -1,9 +1,11 @@
 <script lang="ts">
   import { tick, onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
   import { SvelteSet } from 'svelte/reactivity';
   import FilePreview from './FilePreview.svelte';
   import GitPanel from './GitPanel.svelte';
+  import LocalPicker from './LocalPicker.svelte';
 
   type Props = { sid: string; profileId?: string };
   let { sid, profileId = '' }: Props = $props();
@@ -21,6 +23,12 @@
   type FileTab = { id: number; path: string; name: string; line?: number };
   type PathInfo = { path: string; name: string; is_dir: boolean };
   type GitInfo = { is_repo: boolean; root: string; branch: string };
+  type SelItem = { path: string; name: string; isDir: boolean };
+  type CtxState = { x: number; y: number; row: Row };
+  type Clipboard = { mode: 'copy' | 'cut'; paths: string[] };
+  type PickerState =
+    | { mode: 'upload'; targetDir: string }
+    | { mode: 'folder'; refs: SelItem[] };
 
   const MAX_ROWS_PER_DIR = 3000;
   const MAX_DEPTH = 32;
@@ -81,6 +89,21 @@
   let gitRoot = $state('');
   let gitBranch = $state('');
   let gitOpenSeq = $state(0);
+
+  // ---- 树多选 / 右键菜单 / 站内复制粘贴 / 上传下载 ----
+  const selectedPaths = new SvelteSet<string>();
+  let selAnchor = $state<string | null>(null);
+  let ctx = $state<CtxState | null>(null);
+  let ctxEl: HTMLDivElement | undefined = $state();
+  let clipboard = $state<Clipboard | null>(null);
+  let picker = $state<PickerState | null>(null);
+  let toast = $state('');
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
+  let xferActive = $state(0);
+  const xferDirs = new Map<string, string>();
+  // 会话实例固定，前缀只取一次
+  // svelte-ignore state_referenced_locally
+  const XFER_PREFIX = `files-${sid}-`;
 
   // 左侧目录树宽度可拖动，记住上次设置
   let sideW = $state(300);
@@ -253,13 +276,20 @@
       cur = only.path;
       moved = true;
     }
-    if (moved) await scrollToPath(cur);
+    if (moved) {
+      selectOnly(cur);
+      await scrollToPath(cur);
+    }
   }
 
   async function toggle(path: string) {
     if (path === '/') return;
     if (expanded.has(path) && !errors[path]) {
       expanded.delete(path);
+      // 折叠后把落在该子树里的选中项一起清掉，避免操作到看不见的条目
+      for (const p of [...selectedPaths]) {
+        if (p === path || p.startsWith(`${path}/`)) selectedPaths.delete(p);
+      }
       return;
     }
     expanded.add(path);
@@ -280,16 +310,290 @@
     if (expanded.has(path)) void autoExpandSingle(path);
   }
 
-  function onRow(row: Row) {
+  function rowByPath(p: string): Row | undefined {
+    return rows.find((r) => r.path === p);
+  }
+
+  function selectOnly(p: string) {
+    selectedPaths.clear();
+    selectedPaths.add(p);
+    selAnchor = p;
+    activePath = p;
+  }
+
+  function selectToggle(p: string) {
+    if (selectedPaths.has(p)) selectedPaths.delete(p);
+    else selectedPaths.add(p);
+    selAnchor = p;
+    activePath = p;
+  }
+
+  function selectRange(p: string) {
+    const visible = rows.filter((r) => !r.note && r.path !== '/');
+    const a = selAnchor ? visible.findIndex((r) => r.path === selAnchor) : -1;
+    const b = visible.findIndex((r) => r.path === p);
+    if (a < 0 || b < 0) {
+      selectOnly(p);
+      return;
+    }
+    selectedPaths.clear();
+    for (const r of visible.slice(Math.min(a, b), Math.max(a, b) + 1)) selectedPaths.add(r.path);
+    activePath = p;
+  }
+
+  function selectedItems(): SelItem[] {
+    const out: SelItem[] = [];
+    for (const p of selectedPaths) {
+      const r = rowByPath(p);
+      if (r && !r.note && r.path !== '/') out.push({ path: r.path, name: r.name, isDir: r.isDir });
+    }
+    return out;
+  }
+
+  function onRow(row: Row, e?: MouseEvent) {
     if (row.note) return;
-    if (row.path === '/') return;
-    activePath = row.path;
+    if (row.path === '/') {
+      if (!e || (!e.ctrlKey && !e.metaKey && !e.shiftKey)) selectOnly('/');
+      return;
+    }
+    if (e?.shiftKey) {
+      selectRange(row.path);
+      return;
+    }
+    if (e && (e.ctrlKey || e.metaKey)) {
+      selectToggle(row.path);
+      return;
+    }
+    selectOnly(row.path);
     if (row.isDir) {
       void toggle(row.path);
       return;
     }
     openFile(row.path, row.name);
   }
+
+  function showToast(msg: string, ms = 2600) {
+    toast = msg;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toast = ''; }, ms);
+  }
+
+  function baseName(p: string): string {
+    return p.split(/[\\/]/).pop() || p;
+  }
+
+  function joinRemote(dir: string, name: string): string {
+    return dir === '/' ? `/${name}` : `${dir.replace(/\/+$/, '')}/${name}`;
+  }
+
+  function joinLocal(dir: string, name: string): string {
+    const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/';
+    return dir.endsWith(sep) ? `${dir}${name}` : `${dir}${sep}${name}`;
+  }
+
+  function targetDirOf(row: Row): string {
+    return row.isDir ? row.path : parentDirOf(row.path);
+  }
+
+  function conflictPrompt(action: string, names: string[]): boolean {
+    const shown = names.slice(0, 5).join('、');
+    const more = names.length > 5 ? `… 共 ${names.length} 项` : '';
+    return confirm(`${action}会覆盖同名 ${names.length} 项：${shown}${more}。是否继续？`);
+  }
+
+  function onRowContext(row: Row, e: MouseEvent) {
+    e.preventDefault();
+    if (row.note) return;
+    if (!selectedPaths.has(row.path)) selectOnly(row.path);
+    else activePath = row.path;
+    const mw = 200;
+    const mh = 250;
+    ctx = {
+      x: Math.min(e.clientX, window.innerWidth - mw),
+      y: Math.min(e.clientY, window.innerHeight - mh),
+      row,
+    };
+  }
+
+  function menuSetClipboard(mode: 'copy' | 'cut') {
+    const items = selectedItems();
+    ctx = null;
+    if (!items.length) return;
+    clipboard = { mode, paths: items.map((x) => x.path) };
+    showToast(mode === 'copy' ? `已复制 ${items.length} 项` : `已剪切 ${items.length} 项`);
+  }
+
+  function menuCopyNames() {
+    const items = selectedItems();
+    ctx = null;
+    if (!items.length) return;
+    invoke('clipboard_write', { text: items.map((x) => x.name).join('\n') })
+      .then(() => showToast(`已复制 ${items.length} 个文件名`))
+      .catch((e) => showToast(`复制失败：${e}`, 5000));
+  }
+
+  function menuDownload() {
+    const items = selectedItems();
+    const row = ctx?.row;
+    ctx = null;
+    if (!row || !items.length) return;
+    picker = { mode: 'folder', refs: items };
+  }
+
+  function menuUpload() {
+    const row = ctx?.row;
+    ctx = null;
+    if (!row) return;
+    picker = { mode: 'upload', targetDir: targetDirOf(row) };
+  }
+
+  async function refreshDirs(dirs: string[]) {
+    for (const d of [...new Set(dirs)]) {
+      try {
+        if (d === '/') rootEntries = await listDir('/');
+        else if (childEntries[d]) childEntries = { ...childEntries, [d]: await listDir(d) };
+      } catch { /* 刷新失败不影响操作结果 */ }
+    }
+  }
+
+  async function doPaste() {
+    const cb = clipboard;
+    const row = ctx?.row;
+    ctx = null;
+    if (!cb || !row) return;
+    const dest = targetDirOf(row);
+    const tasks = cb.paths
+      .map((from) => ({ from, name: baseName(from), to: joinRemote(dest, baseName(from)) }))
+      .filter((t) => t.to !== t.from);
+    if (!tasks.length) {
+      showToast('目标目录与源相同');
+      return;
+    }
+    if (tasks.some((t) => dest === t.from || dest.startsWith(`${t.from}/`))) {
+      showToast('不能复制/移动到自身或其子目录');
+      return;
+    }
+    const conflicts: string[] = [];
+    for (const t of tasks) {
+      try {
+        await invoke('sftp_stat', { sid, path: t.to });
+        conflicts.push(t.name);
+      } catch { /* 不存在 */ }
+    }
+    if (conflicts.length && !conflictPrompt(cb.mode === 'cut' ? '移动' : '复制', conflicts)) return;
+    const fails: string[] = [];
+    for (const t of tasks) {
+      try {
+        // 覆盖：先删掉同名目标，避免 cp 把目录拷进已存在的同名目录里
+        if (conflicts.includes(t.name)) {
+          await invoke('sftp_remove', { sid, path: t.to, recursive: true }).catch(() => {});
+        }
+        if (cb.mode === 'cut') {
+          await invoke('sftp_rename', { sid, from: t.from, to: t.to });
+        } else {
+          await invoke('sftp_copy_path', { sid, from: t.from, to: t.to });
+        }
+      } catch (e) {
+        fails.push(`${t.name}: ${e}`);
+      }
+    }
+    if (cb.mode === 'cut') clipboard = null;
+    await refreshDirs([dest, ...tasks.map((t) => parentDirOf(t.from))]);
+    if (fails.length) showToast(`部分失败：${fails[0]}`, 6000);
+    else showToast(`已${cb.mode === 'cut' ? '移动' : '复制'} ${tasks.length} 项`);
+  }
+
+  function startTransfer(from: string, to: string, download: boolean, label: string, refreshDir?: string) {
+    const id = `${XFER_PREFIX}${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    if (refreshDir) xferDirs.set(id, refreshDir);
+    xferActive++;
+    invoke('sftp_transfer', { req: { sid, transfer_id: id, from, to }, download })
+      .catch((e) => {
+        xferActive = Math.max(0, xferActive - 1);
+        showToast(`${label} 失败：${e}`, 6000);
+      });
+  }
+
+  async function downloadTo(p: Extract<PickerState, { mode: 'folder' }>, localDir: string) {
+    picker = null;
+    if (!localDir) return;
+    const items = p.refs;
+    let existing: string[] = [];
+    try {
+      const list = await invoke<{ name: string }[]>('local_list', { path: localDir });
+      existing = list.map((e) => e.name);
+    } catch { /* 目录不可读时交给传输给出错误 */ }
+    const conflicts = items.map((x) => x.name).filter((n) => existing.includes(n));
+    if (conflicts.length && !conflictPrompt('下载', conflicts)) return;
+    for (const it of items) startTransfer(it.path, joinLocal(localDir, it.name), true, it.name);
+    showToast(`开始下载 ${items.length} 项`);
+  }
+
+  async function uploadPicked(p: Extract<PickerState, { mode: 'upload' }>, paths: string[]) {
+    picker = null;
+    // 去掉被另一个已选目录包含的路径，避免同一份内容传两遍
+    const sorted = [...paths].sort((a, b) => a.length - b.length);
+    const roots: string[] = [];
+    for (const path of sorted) {
+      const inside = roots.some((r) => {
+        const sep = r.includes('\\') && !r.includes('/') ? '\\' : '/';
+        return path === r || path.startsWith(r.endsWith(sep) ? r : `${r}${sep}`);
+      });
+      if (!inside) roots.push(path);
+    }
+    let remoteNames: string[] = [];
+    try {
+      const list = await invoke<Entry[]>('sftp_list', { sid, path: p.targetDir });
+      remoteNames = list.map((e) => e.name);
+    } catch { /* 目录读不到时交给传输给出错误 */ }
+    const conflicts = roots.map(baseName).filter((n) => remoteNames.includes(n));
+    if (conflicts.length && !conflictPrompt('上传', conflicts)) return;
+    for (const path of roots) {
+      const name = baseName(path);
+      startTransfer(path, joinRemote(p.targetDir, name), false, name, p.targetDir);
+    }
+    showToast(`开始上传 ${roots.length} 项`);
+  }
+
+  $effect(() => {
+    if (!ctx) return;
+    const away = (e: PointerEvent) => {
+      if (ctxEl && e.target instanceof Node && ctxEl.contains(e.target)) return;
+      ctx = null;
+    };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') ctx = null; };
+    const close = () => { ctx = null; };
+    window.addEventListener('pointerdown', away, true);
+    window.addEventListener('keydown', esc, true);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
+    return () => {
+      window.removeEventListener('pointerdown', away, true);
+      window.removeEventListener('keydown', esc, true);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', close, true);
+    };
+  });
+
+  onMount(() => {
+    let un: (() => void) | undefined;
+    listen<{ id: string; ok: boolean; error: string }>('sftp-done', (ev) => {
+      const id = ev.payload.id;
+      if (!id.startsWith(XFER_PREFIX)) return;
+      xferActive = Math.max(0, xferActive - 1);
+      const d = xferDirs.get(id);
+      if (d) {
+        xferDirs.delete(id);
+        void refreshDirs([d]);
+      }
+      if (ev.payload.ok) showToast('传输完成', 1800);
+      else showToast(`传输失败：${ev.payload.error}`, 6000);
+    }).then((fn) => { un = fn; }).catch(() => {});
+    return () => un?.();
+  });
+
+  const ctxItems = $derived.by(() => (ctx ? selectedItems() : []));
+
 
   function openFile(path: string, name: string, line?: number) {
     const existing = fileTabs.find((t) => t.path === path);
@@ -336,6 +640,9 @@
     expanded.clear();
     expanded.add('/');
     activePath = null;
+    selectedPaths.clear();
+    selAnchor = null;
+    ctx = null;
     await init();
     if (workdir) await revealDir(workdir);
   }
@@ -725,14 +1032,16 @@
             <div class="row note" style:padding-left={`${8 + row.depth * 14}px`}>{row.name}</div>
           {:else}
             <button type="button" role="treeitem" aria-level={row.depth + 1}
-                    aria-selected={row.path === activePath}
+                    aria-selected={selectedPaths.has(row.path)}
                     aria-expanded={row.isDir ? expanded.has(row.path) : undefined}
                     class="row" class:dir={row.isDir} class:active={row.path === activePath}
+                    class:selected={selectedPaths.has(row.path)}
                     class:root={row.path === '/'}
                     data-path={row.path}
                     title={row.path}
                     style:padding-left={`${8 + row.depth * 14}px`}
-                    onclick={() => onRow(row)}>
+                    onclick={(e) => onRow(row, e)}
+                    oncontextmenu={(e) => onRowContext(row, e)}>
               <span class="tw">{row.isDir && row.path !== '/' ? (expanded.has(row.path) ? '▾' : '▸') : ''}</span>
               <span class="ic">{row.isDir ? '📁' : '📄'}</span>
               <span class="nm">{row.name}</span>
@@ -899,6 +1208,37 @@
               onClose={() => (gitOpen = false)}
               onOpenFile={(p) => { gitOpen = false; openFile(p, p.split('/').pop() || p); }} />
   {/if}
+
+  {#if ctx}
+    <div class="tctx" bind:this={ctxEl} role="menu" aria-label="文件操作"
+         style:left={`${ctx.x}px`} style:top={`${ctx.y}px`}>
+      <button role="menuitem" disabled={!ctxItems.length} onclick={() => menuSetClipboard('copy')}>复制</button>
+      <button role="menuitem" disabled={!ctxItems.length} onclick={() => menuSetClipboard('cut')}>剪切</button>
+      <button role="menuitem" disabled={!clipboard} onclick={() => void doPaste()}>粘贴</button>
+      <button role="menuitem" disabled={!ctxItems.length} onclick={menuCopyNames}>复制文件名</button>
+      <div class="tsep"></div>
+      <button role="menuitem" disabled={!ctxItems.length} onclick={menuDownload}>下载</button>
+      <button role="menuitem" onclick={menuUpload}>上传</button>
+    </div>
+  {/if}
+
+  {#if picker}
+    <LocalPicker mode={picker.mode}
+                 onClose={() => (picker = null)}
+                 onPick={(paths) => {
+                   const p = picker;
+                   if (!p) return;
+                   if (p.mode === 'upload') void uploadPicked(p, paths);
+                   else void downloadTo(p, paths[0] ?? '');
+                 }} />
+  {/if}
+
+  {#if toast || xferActive}
+    <div class="xtoast" role="status">
+      {#if xferActive}<span class="xspin"></span><span>{xferActive} 个传输进行中</span>{/if}
+      {#if toast}<span>{toast}</span>{/if}
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -954,6 +1294,8 @@
     background: none; border: none; color: #ccc; font: inherit; text-align: left; cursor: pointer; border-radius: 4px; white-space: nowrap; }
   .row:hover { background: #232323; }
   .row.active { background: #22304a; color: #cfe1ff; }
+  .row.selected { background: #22304a; color: #cfe1ff; }
+  .row.active.selected { box-shadow: inset 0 0 0 1px #4c8bf5; }
   .row.root { color: #999; }
   .row.note { color: #777; font-style: italic; cursor: default; }
   .row.note:hover { background: none; }
@@ -1028,4 +1370,18 @@
   .hln { width: 54px; flex-shrink: 0; text-align: right; color: #8ab4f8; font-size: 11.5px; font-family: ui-monospace, monospace; }
   .hsnip { flex: 1; min-width: 0; color: #cfe1ff; font-size: 11.5px; font-family: ui-monospace, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hsz { color: #777; font-size: 11px; flex-shrink: 0; }
+
+  .tctx { position: fixed; z-index: 140; min-width: 180px; background: #262626; border: 1px solid #454545;
+    border-radius: 6px; padding: 4px; box-shadow: 0 8px 24px rgba(0, 0, 0, .55); }
+  .tctx button { display: block; width: 100%; text-align: left; background: none; border: none; color: #ccc;
+    padding: 6px 10px; border-radius: 4px; font: inherit; font-size: 12.5px; cursor: pointer; }
+  .tctx button:hover:not(:disabled) { background: #363636; color: #fff; }
+  .tctx button:disabled { color: #666; cursor: default; }
+  .tsep { height: 1px; margin: 4px 6px; background: #3a3a3a; }
+  .xtoast { position: fixed; z-index: 135; right: 14px; bottom: 14px; display: flex; align-items: center; gap: 8px;
+    max-width: 70vw; background: #24303f; border: 1px solid #3d5a7a; color: #cfe1ff; border-radius: 7px;
+    padding: 6px 12px; font-size: 12px; box-shadow: 0 6px 20px rgba(0, 0, 0, .5); }
+  .xspin { width: 10px; height: 10px; border: 2px solid #445; border-top-color: #8ab4f8; border-radius: 50%;
+    display: inline-block; animation: xspin .8s linear infinite; }
+  @keyframes xspin { to { transform: rotate(360deg); } }
 </style>

@@ -368,6 +368,11 @@ pub enum SftpJob {
         root: String,
         reply: oneshot::Sender<Result<Vec<GitRef>, String>>,
     },
+    CopyPath {
+        from: String,
+        to: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     GitDiff {
         root: String,
         from: String,
@@ -578,6 +583,12 @@ pub fn spawn_worker(
                     let handle = handle.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = reply.send(git_refs_exec(&handle, &root).await);
+                    });
+                }
+                SftpJob::CopyPath { from, to, reply } => {
+                    let handle = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = reply.send(copy_path_exec(&handle, &from, &to).await);
                     });
                 }
                 SftpJob::GitDiff { root, from, to, path, reply } => {
@@ -2122,6 +2133,29 @@ where
     Ok(GitDiff { text, truncated: out.truncated || cut })
 }
 
+/// 远端站内复制：走远端 cp -R，避免把大目录先下载再上传
+pub async fn copy_path_exec<H>(
+    handle: &russh::client::Handle<H>,
+    from: &str,
+    to: &str,
+) -> Result<(), String>
+where
+    H: russh::client::Handler + Send + Sync,
+{
+    let cancel = AtomicBool::new(false);
+    let cmd = format!("cp -R -p {} {}", shell_quote(from), shell_quote(to));
+    let out = exec_capture(handle, &cmd, &cancel).await?;
+    if out.code != 0 {
+        let detail = if out.stderr.trim().is_empty() {
+            format!("退出码 {}", out.code)
+        } else {
+            out.stderr.trim().to_string()
+        };
+        return Err(format!("复制失败：{detail}"));
+    }
+    Ok(())
+}
+
 // ---------- Tauri 命令 ----------
 
 fn job_tx(registry: &State<Mutex<SftpRegistry>>, sid: &str) -> Result<mpsc::UnboundedSender<SftpJob>, String> {
@@ -2560,6 +2594,19 @@ pub async fn sftp_git_files(
     let tx = job_tx(&registry, &sid)?;
     let (r, rx) = oneshot::channel();
     tx.send(SftpJob::GitFiles { root, rev, reply: r }).map_err(|_| "SFTP worker 已退出".to_string())?;
+    rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
+}
+
+#[tauri::command]
+pub async fn sftp_copy_path(
+    registry: State<'_, Mutex<SftpRegistry>>,
+    sid: String,
+    from: String,
+    to: String,
+) -> Result<(), String> {
+    let tx = job_tx(&registry, &sid)?;
+    let (r, rx) = oneshot::channel();
+    tx.send(SftpJob::CopyPath { from, to, reply: r }).map_err(|_| "SFTP worker 已退出".to_string())?;
     rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
 }
 
