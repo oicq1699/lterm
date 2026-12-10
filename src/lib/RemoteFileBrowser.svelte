@@ -82,6 +82,36 @@
   let gitBranch = $state('');
   let gitOpenSeq = $state(0);
 
+  // 左侧目录树宽度可拖动，记住上次设置
+  let sideW = $state(300);
+  try {
+    const saved = Number(localStorage.getItem('lterm.files.sideW'));
+    if (Number.isFinite(saved) && saved >= 160) sideW = saved;
+  } catch { /* localStorage 不可用就用默认值 */ }
+
+  function startSideResize(e: PointerEvent) {
+    e.preventDefault();
+    const el = e.currentTarget as HTMLElement;
+    const startX = e.clientX;
+    const startW = sideW;
+    el.setPointerCapture(e.pointerId);
+    document.body.style.userSelect = 'none';
+    const move = (ev: PointerEvent) => {
+      const max = Math.max(240, window.innerWidth - 260);
+      sideW = Math.min(max, Math.max(160, startW + ev.clientX - startX));
+    };
+    const end = () => {
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', end);
+      el.removeEventListener('pointercancel', end);
+      document.body.style.userSelect = '';
+      try { localStorage.setItem('lterm.files.sideW', String(sideW)); } catch { /* ignore */ }
+    };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+  }
+
   const hitGroups = $derived.by(() => {
     const map = new Map<string, { path: string; name: string; size: number; hits: SearchHit[] }>();
     for (const h of searchHits) {
@@ -595,7 +625,7 @@
 </script>
 
 <div class="wrap">
-  <aside class="side">
+  <aside class="side" style:width={`${sideW}px`}>
     <div class="side-head">
       <span class="ttl">远程文件</span>
       <button title="搜索文件/文本 (Ctrl+Shift+F)" onclick={() => void openSearch()}>🔍</button>
@@ -676,6 +706,8 @@
       </div>
     {/if}
   </aside>
+  <div class="vsplit" role="separator" aria-orientation="vertical" title="拖动调整宽度"
+       onpointerdown={startSideResize}></div>
   <main class="main">
     {#if fileTabs.length}
       <div class="ftabs" bind:this={ftabsEl}>
@@ -834,7 +866,9 @@
 
 <style>
   .wrap { display: flex; height: 100vh; background: #1e1e1e; color: #ddd; font-family: system-ui, sans-serif; font-size: 13px; }
-  .side { width: 300px; min-width: 220px; flex-shrink: 0; display: flex; flex-direction: column; background: #161616; border-right: 1px solid #333; }
+  .side { min-width: 160px; flex-shrink: 0; display: flex; flex-direction: column; background: #161616; border-right: 1px solid #333; }
+  .vsplit { width: 5px; flex-shrink: 0; cursor: col-resize; background: #262626; }
+  .vsplit:hover, .vsplit:active { background: #4c8bf5; }
   .side-head { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid #2a2a2a; }
   .side-head .ttl { flex: 1; color: #999; font-size: 12px; }
   .side-head button { background: none; border: none; color: #8ab4f8; cursor: pointer; font-size: 13px; padding: 2px 6px; border-radius: 4px; }
@@ -879,7 +913,7 @@
   .side-err { padding: 14px; color: #e57373; display: flex; flex-direction: column; gap: 10px; }
   .side-err button { align-self: flex-start; background: #232323; border: 1px solid #3a3a3a; color: #ccc; border-radius: 5px; padding: 3px 10px; cursor: pointer; }
   .tree { flex: 1; overflow: auto; padding: 4px 0 12px; }
-  .row { display: flex; align-items: center; gap: 4px; width: calc(100% - 8px); margin: 0 4px; padding: 2px 6px; box-sizing: border-box;
+  .row { display: flex; align-items: center; gap: 4px; width: max-content; min-width: calc(100% - 8px); margin: 0 4px; padding: 2px 6px; box-sizing: border-box;
     background: none; border: none; color: #ccc; font: inherit; text-align: left; cursor: pointer; border-radius: 4px; white-space: nowrap; }
   .row:hover { background: #232323; }
   .row.active { background: #22304a; color: #cfe1ff; }
