@@ -223,6 +223,39 @@
     }
   }
 
+  // 展开目录后，如果该层只有一个可见子目录（隐藏项不计），继续往下展开，
+  // 直到出现多个条目或唯一项不是目录为止
+  async function autoExpandSingle(dir: string) {
+    let cur = dir;
+    let moved = false;
+    for (let guard = 0; guard < 32; guard++) {
+      if (!expanded.has(cur)) break;
+      const kids = childEntries[cur];
+      if (!kids) break;
+      const visible = kids.filter((k) => !k.name.startsWith('.'));
+      if (visible.length !== 1) break;
+      const only = visible[0];
+      if (!only.is_dir || expanded.has(only.path)) break;
+      expanded.add(only.path);
+      if (!childEntries[only.path]) {
+        loading.add(only.path);
+        try {
+          const list = await listDir(only.path);
+          childEntries = { ...childEntries, [only.path]: list };
+        } catch (e) {
+          errors = { ...errors, [only.path]: String(e) };
+          break;
+        } finally {
+          loading.delete(only.path);
+        }
+      }
+      activePath = only.path;
+      cur = only.path;
+      moved = true;
+    }
+    if (moved) await scrollToPath(cur);
+  }
+
   async function toggle(path: string) {
     if (path === '/') return;
     if (expanded.has(path) && !errors[path]) {
@@ -230,7 +263,10 @@
       return;
     }
     expanded.add(path);
-    if (childEntries[path]) return;
+    if (childEntries[path]) {
+      void autoExpandSingle(path);
+      return;
+    }
     loading.add(path);
     if (errors[path]) errors = { ...errors, [path]: '' };
     try {
@@ -241,6 +277,7 @@
     } finally {
       loading.delete(path);
     }
+    if (expanded.has(path)) void autoExpandSingle(path);
   }
 
   function onRow(row: Row) {
