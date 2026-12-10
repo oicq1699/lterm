@@ -68,6 +68,38 @@
   let jumping = $state(false);
   let listEl: HTMLDivElement | undefined = $state();
 
+  // 左侧提交列表宽度可拖动，记住上次设置
+  let listW = $state(480);
+  try {
+    const saved = Number(localStorage.getItem('lterm.git.listW'));
+    if (Number.isFinite(saved) && saved >= 240) listW = saved;
+  } catch { /* localStorage 不可用就用默认值 */ }
+
+  function startListResize(e: PointerEvent) {
+    e.preventDefault();
+    const el = e.currentTarget as HTMLElement;
+    const dlg = el.closest('.gdlg') as HTMLElement | null;
+    const total = dlg?.getBoundingClientRect().width ?? window.innerWidth;
+    const max = Math.max(260, total - 280);
+    const startX = e.clientX;
+    const startW = listW;
+    el.setPointerCapture(e.pointerId);
+    document.body.style.userSelect = 'none';
+    const move = (ev: PointerEvent) => {
+      listW = Math.min(max, Math.max(240, startW + ev.clientX - startX));
+    };
+    const end = () => {
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', end);
+      el.removeEventListener('pointercancel', end);
+      document.body.style.userSelect = '';
+      try { localStorage.setItem('lterm.git.listW', String(listW)); } catch { /* ignore */ }
+    };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+  }
+
   // ---- 提交图：按 --all 的拓扑顺序给每条历史分 lane，渲染分叉/合并 ----
   const LANE_W = 14;
   const ROW_H = 50;
@@ -514,7 +546,7 @@
   </div>
 
   <div class="gbody">
-    <div class="glist" bind:this={listEl}>
+    <div class="glist" bind:this={listEl} style:width={`${listW}px`}>
       {#if loading && !commits.length}
         <div class="gmsg">读取中…</div>
       {:else if error}
@@ -563,6 +595,9 @@
         {/if}
       {/if}
     </div>
+
+    <div class="gsplit" role="separator" aria-orientation="vertical" title="拖动调整宽度"
+         onpointerdown={startListResize}></div>
 
     <div class="gdetail">
       {#if scope === 'file'}
@@ -649,7 +684,6 @@
     display: flex; flex-direction: column; background: #1d1d1d; border: 1px solid #3a3a3a; border-radius: 8px;
     box-shadow: 0 12px 36px rgba(0, 0, 0, .6); overflow: hidden; }
   .gdlg.maximized { left: 0; top: 0; width: 100vw; height: 100vh; max-width: none; transform: none; border-radius: 0; border: none; }
-  .gdlg.maximized .glist { width: 560px; }
   .ghead { position: relative; z-index: 2; display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid #2a2a2a; flex-shrink: 0; }
   .gtitle { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
   .gname { color: #eee; font-weight: 600; }
@@ -674,7 +708,9 @@
   .gx2 { background: #232323; border: 1px solid #3a3a3a; color: #bbb; border-radius: 5px; padding: 3px 10px; font-size: 12px; cursor: pointer; flex-shrink: 0; }
   .gx2:hover { border-color: #8ab4f8; color: #8ab4f8; }
   .gbody { flex: 1; min-height: 0; display: flex; overflow: hidden; }
-  .glist { width: 480px; flex-shrink: 0; border-right: 1px solid #2a2a2a; overflow-y: auto; padding: 0 4px 8px; }
+  .glist { flex-shrink: 0; min-width: 240px; max-width: calc(100% - 280px); border-right: 1px solid #2a2a2a; overflow-y: auto; padding: 0 4px 8px; }
+  .gsplit { width: 5px; flex-shrink: 0; cursor: col-resize; background: #262626; }
+  .gsplit:hover, .gsplit:active { background: #4c8bf5; }
   .gc { display: flex; align-items: center; gap: 6px; height: 50px; box-sizing: border-box; padding: 4px 8px; border-radius: 5px; cursor: pointer; }
   .gc:hover { background: #262626; }
   .gc.active { background: #22304a; }
