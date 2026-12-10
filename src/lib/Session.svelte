@@ -100,7 +100,7 @@
     filesOpening = true;
     try {
       await invoke('sftp_open', { sid: sessionId, profileId, password: sessionPassword, proxyPasswords: sessionPasswords });
-      await invoke('open_files_window', { sid: sessionId, profileId, title: `文件浏览 · ${profileName || profileId}` });
+      await invoke('open_files_window', { sid: sessionId, profileId, title: `远程文件浏览 · ${profileName || profileId}` });
     } catch (e) { alert(String(e)); }
     finally { filesOpening = false; }
   }
