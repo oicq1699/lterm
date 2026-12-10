@@ -8,7 +8,7 @@
     | { kind: 'hunk'; text: string }
     | { kind: 'pair'; left: Cell; right: Cell };
 
-  const MAX_ROWS = 4000;
+  const MAX_ROWS = 8000;
 
   // 把 unified diff 拆成左右两栏：连续的删除/新增按位置配对，多出来的行另一侧留空。
   const parsed = $derived.by(() => {

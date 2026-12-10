@@ -1337,6 +1337,8 @@ const EXEC_MAX_STDERR: usize = 64 * 1024;
 const GIT_MAX_FILES: usize = 1000;
 /// 单次 diff 送往前端的最大字节数
 const GIT_DIFF_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// diff 的上下文行数：取一个足够大的值，让比较能看到完整文件而不是只显示改动片段
+const GIT_DIFF_CONTEXT: usize = 1_000_000;
 
 struct ExecResult {
     stdout: Vec<u8>,
@@ -2003,7 +2005,7 @@ pub async fn git_refs_exec<H>(
 where
     H: russh::client::Handler + Send + Sync,
 {
-    let args = "for-each-ref --format=%(refname:short)%x1f%(refname)%x1f%(objecttype)%x1f%(objectname)%x1f%(*objectname) refs/heads refs/remotes refs/tags";
+    let args = "for-each-ref --format='%(refname:short)\t%(refname)\t%(objecttype)\t%(objectname)\t%(*objectname)' refs/heads refs/remotes refs/tags";
     let out = git_exec(handle, root, args).await?;
     if out.code != 0 {
         let detail = if out.stderr.trim().is_empty() {
@@ -2022,7 +2024,7 @@ fn parse_refs(data: &[u8]) -> Vec<GitRef> {
         if line.trim().is_empty() {
             continue;
         }
-        let mut f = line.splitn(5, '\x1f');
+        let mut f = line.splitn(5, '\t');
         let name = f.next().unwrap_or("").trim().to_string();
         let full = f.next().unwrap_or("").trim();
         let _objecttype = f.next().unwrap_or("").trim();
@@ -2068,7 +2070,7 @@ where
     H: russh::client::Handler + Send + Sync,
 {
     check_rev(from)?;
-    let mut args = format!("diff --no-color --no-ext-diff -M {}", shell_quote(from));
+    let mut args = format!("diff --no-color --no-ext-diff -M -U{GIT_DIFF_CONTEXT} {}", shell_quote(from));
     if let Some(t) = to {
         check_rev(t)?;
         args.push_str(&format!(" {}", shell_quote(t)));
@@ -2103,7 +2105,7 @@ where
     let rel = git_rel(root, path)?;
     // 与改动文件列表保持一致：合并提交按第一父提交比较，根提交直接展示新增
     let args = format!(
-        "show --no-color --format= -p -M --first-parent {} -- {}",
+        "show --no-color --format= -p -M --first-parent -U{GIT_DIFF_CONTEXT} {} -- {}",
         shell_quote(rev),
         shell_quote(&rel)
     );
@@ -3369,11 +3371,11 @@ mod tests {
 
     #[test]
     fn parses_git_refs_and_peels_annotated_tags() {
-        let data = b"master\x1frefs/heads/master\x1fcommit\x1faaa\x1f\n\
-                     v1.0\x1frefs/tags/v1.0\x1ftag\x1ftagobj\x1fccc\n\
-                     light\x1frefs/tags/light\x1fcommit\x1fbbb\x1f\n\
-                     origin/master\x1frefs/remotes/origin/master\x1fcommit\x1fddd\x1f\n\
-                     origin/HEAD\x1frefs/remotes/origin/HEAD\x1fcommit\x1feee\x1f\n";
+        let data = b"master\trefs/heads/master\tcommit\taaa\t\n\
+                     v1.0\trefs/tags/v1.0\ttag\ttagobj\tccc\n\
+                     light\trefs/tags/light\tcommit\tbbb\t\n\
+                     origin/master\trefs/remotes/origin/master\tcommit\tddd\t\n\
+                     origin/HEAD\trefs/remotes/origin/HEAD\tcommit\teee\t\n";
         let refs = parse_refs(data);
         assert_eq!(refs.len(), 4, "origin/HEAD 应被过滤");
         assert_eq!(refs[0].name, "master");
