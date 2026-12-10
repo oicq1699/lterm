@@ -196,6 +196,7 @@ pub fn run() {
             sftp::sftp_git_info,
             sftp::sftp_git_log,
             sftp::sftp_git_files,
+            sftp::sftp_git_refs,
             sftp::sftp_git_diff,
             sftp::sftp_git_commit_diff,
             sftp::sftp_mkdir,

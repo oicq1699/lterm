@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
+  import { tick } from 'svelte';
   import DiffView from './DiffView.svelte';
 
   type Props = {
@@ -31,6 +32,7 @@
   type FileChange = { status: string; path: string; old_path: string | null };
   type CommitFiles = { files: FileChange[]; truncated: boolean };
   type DiffOut = { text: string; truncated: boolean };
+  type GitRef = { name: string; kind: string; hash: string };
   type Scope = 'repo' | 'file';
 
   const PAGE = 100;
@@ -61,6 +63,10 @@
   let diffSeq = 0;
 
   let maximized = $state(false);
+  let refs = $state.raw<GitRef[]>([]);
+  let refsLoading = $state(false);
+  let jumping = $state(false);
+  let listEl: HTMLDivElement | undefined = $state();
 
   // ---- 提交图：按 --all 的拓扑顺序给每条历史分 lane，渲染分叉/合并 ----
   const LANE_W = 14;
@@ -163,6 +169,53 @@
     return out;
   }
 
+  const refGroups = $derived.by(() => {
+    const defs = [
+      { label: '本地分支', kind: 'branch' },
+      { label: '标签', kind: 'tag' },
+      { label: '远端分支', kind: 'remote' },
+    ];
+    return defs
+      .map((d) => ({ ...d, items: refs.filter((r) => r.kind === d.kind) }))
+      .filter((g) => g.items.length);
+  });
+
+  async function loadRefs() {
+    refsLoading = true;
+    try {
+      refs = await invoke<GitRef[]>('sftp_git_refs', { sid, root: trimRoot });
+    } catch {
+      refs = [];
+    } finally {
+      refsLoading = false;
+    }
+  }
+
+  // 选中分支/tag 后滚到它的提交；目标不在当前页就继续向后加载，最多 10 页
+  async function jumpToRef(hash: string) {
+    if (!hash || jumping) return;
+    jumping = true;
+    error = '';
+    try {
+      let idx = commits.findIndex((c) => c.hash === hash);
+      for (let pages = 0; idx < 0 && !exhausted && pages < 10; pages++) {
+        const before = commits.length;
+        await loadLog(true);
+        if (commits.length === before) break;
+        idx = commits.findIndex((c) => c.hash === hash);
+      }
+      if (idx < 0) {
+        error = '该分支/标签的提交不在已加载的历史里';
+        return;
+      }
+      void selectCommit(commits[idx]);
+      await tick();
+      listEl?.querySelector<HTMLElement>(`[data-gc="${hash}"]`)?.scrollIntoView({ block: 'center' });
+    } finally {
+      jumping = false;
+    }
+  }
+
   const trimRoot = $derived(root.replace(/\/+$/, '') || '/');
 
   const MESSAGE_MAX = 100_000;
@@ -228,6 +281,7 @@
     exhausted = false;
     error = '';
     resetDetail();
+    if (s === 'repo' && !refs.length) void loadRefs();
     void loadLog();
   }
 
@@ -257,6 +311,26 @@
     files = [];
     filesTruncated = false;
     filesError = '';
+    filesLoading = false;
+    filesSeq++;
+
+    // 单文件日志：点一行直接显示与上一版的差异，不展示提交正文/改动文件
+    if (scope === 'file' && filePath) {
+      const prev = prevHash(c);
+      if (prev) {
+        await showDiff(
+          () => invoke<DiffOut>('sftp_git_diff', { sid, root: trimRoot, from: prev, to: c.hash, path: filePath }),
+          `${prev.slice(0, 7)} → ${c.short} · ${rel(filePath)}`,
+        );
+      } else {
+        await showDiff(
+          () => invoke<DiffOut>('sftp_git_commit_diff', { sid, root: trimRoot, rev: c.hash, path: filePath }),
+          `${c.short} · ${rel(filePath)}（首个版本）`,
+        );
+      }
+      return;
+    }
+
     const my = ++filesSeq;
     filesLoading = true;
     try {
@@ -367,13 +441,17 @@
 
   function resetForOpen() {
     scope = filePath ? 'file' : 'repo';
+    // 工作目录日志默认最大化；单文件历史保持普通窗口
+    maximized = !filePath;
     follow = true;
     commits = [];
     exhausted = false;
     error = '';
     selected = [];
+    refs = [];
     logSeq++;
     resetDetail();
+    if (!filePath) void loadRefs();
     void loadLog();
   }
 
@@ -417,13 +495,26 @@
       <span class="gsub" title={filePath}>{rel(filePath)}</span>
       <label class="gfollow"><input type="checkbox" checked={follow} onchange={toggleFollow} /> 跟随重命名</label>
     {/if}
+    {#if scope === 'repo'}
+      <select class="grefsel" disabled={refsLoading || jumping} aria-label="跳转到分支或标签"
+              onchange={(e) => { const v = e.currentTarget.value; e.currentTarget.value = ''; void jumpToRef(v); }}>
+        <option value="">跳转到分支 / tag…</option>
+        {#each refGroups as g (g.kind)}
+          <optgroup label={g.label}>
+            {#each g.items as r (r.kind + r.name)}
+              <option value={r.hash}>{r.name}</option>
+            {/each}
+          </optgroup>
+        {/each}
+      </select>
+    {/if}
     <span class="gspacer"></span>
     <button class="greload" onclick={reload} title="重新读取">⟳</button>
     <button class="gx2" type="button" onpointerdown={closeOnPointer} onclick={onClose} aria-label="关闭 Git 记录">关闭</button>
   </div>
 
   <div class="gbody">
-    <div class="glist">
+    <div class="glist" bind:this={listEl}>
       {#if loading && !commits.length}
         <div class="gmsg">读取中…</div>
       {:else if error}
@@ -432,7 +523,7 @@
         <div class="gmsg">{scope === 'file' ? '该文件还没有提交记录' : '仓库还没有提交记录'}</div>
       {:else}
         {#each commits as c, i (c.hash)}
-          <div class="gc" class:active={detailCommit?.hash === c.hash} role="button" tabindex="0"
+          <div class="gc" class:active={detailCommit?.hash === c.hash} role="button" tabindex="0" data-gc={c.hash}
                onclick={() => void selectCommit(c)}
                onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void selectCommit(c); } }}>
             {#if scope === 'file'}
@@ -441,13 +532,15 @@
                      onclick={(e) => e.stopPropagation()}
                      onchange={() => toggleSelect(c)} />
             {/if}
-            <svg class="graph" width={graph.width} height={ROW_H} aria-hidden="true">
-              {#each graph.rows[i]?.paths ?? [] as p}
-                <path d={p.d} stroke={p.color} />
-              {/each}
-              <circle cx={graph.rows[i]?.nodeX ?? 0} cy={ROW_H / 2} r="4.5"
-                      fill={graph.rows[i]?.nodeColor ?? '#888'} stroke="#101010" stroke-width="1.5" />
-            </svg>
+            {#if scope === 'repo'}
+              <svg class="graph" width={graph.width} height={ROW_H} aria-hidden="true">
+                {#each graph.rows[i]?.paths ?? [] as p}
+                  <path d={p.d} stroke={p.color} />
+                {/each}
+                <circle cx={graph.rows[i]?.nodeX ?? 0} cy={ROW_H / 2} r="4.5"
+                        fill={graph.rows[i]?.nodeColor ?? '#888'} stroke="#101010" stroke-width="1.5" />
+              </svg>
+            {/if}
             <div class="gcmain">
               <div class="gcsubj" title={c.subject}>
                 {#each refChips(c.refs) as r}
@@ -478,9 +571,8 @@
             <button class="primary" onclick={compareSelected}>比较所选两个版本</button>
           {:else if detailCommit}
             <button class="primary" onclick={() => compareWorking(detailCommit!)}>与工作区比较</button>
-            <button disabled={!prevHash(detailCommit)} onclick={() => comparePrev(detailCommit!)}>与上一版比较</button>
           {:else}
-            <span class="ghint2">点选提交可与工作区/上一版比较；勾选两个提交可直接比较</span>
+            <span class="ghint2">点选提交查看与上一版的差异；勾选两个提交可直接比较</span>
           {/if}
         </div>
       {/if}
@@ -495,10 +587,12 @@
             <span class="dtitle" title={diffTitle}>{diffTitle}</span>
             {#if diff.truncated}<span class="dwarn">输出过大，已截断</span>{/if}
             <span class="gspacer"></span>
-            <button class="dback" onclick={closeDiff}>返回提交详情</button>
+            {#if scope === 'repo'}
+              <button class="dback" onclick={closeDiff}>返回提交详情</button>
+            {/if}
           </div>
           <DiffView text={diff.text} />
-        {:else if detailCommit}
+        {:else if detailCommit && scope === 'repo'}
           <div class="det">
             <div class="dsubj">{detailCommit.subject || '（无提交信息）'}</div>
             <div class="dmeta">
@@ -531,7 +625,9 @@
             {/if}
           </div>
         {:else}
-          <div class="gempty">点击左侧提交查看改动详情；在「当前文件」下可比较版本</div>
+          <div class="gempty">
+            {scope === 'file' ? '点击左侧提交查看与上一版的差异；勾选两个提交可比较' : '点击左侧提交查看改动详情'}
+          </div>
         {/if}
 
         {#snippet failed(error, reset)}
@@ -570,6 +666,9 @@
   .gtabs > button.on { background: #233a5c; border-color: #4c8bf5; color: #cfe1ff; }
   .gtabs > button:disabled { color: #555; cursor: default; }
   .gsub { color: #8ab4f8; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 360px; }
+  .grefsel { background: #232323; border: 1px solid #3a3a3a; color: #bbb; border-radius: 5px; padding: 3px 6px;
+    font-size: 12px; max-width: 210px; min-width: 0; flex-shrink: 1; }
+  .grefsel:disabled { opacity: .55; }
   .gfollow { display: flex; align-items: center; gap: 5px; color: #999; font-size: 12px; cursor: pointer; flex-shrink: 0; }
   .greload { margin-left: auto; }
   .gx2 { background: #232323; border: 1px solid #3a3a3a; color: #bbb; border-radius: 5px; padding: 3px 10px; font-size: 12px; cursor: pointer; flex-shrink: 0; }

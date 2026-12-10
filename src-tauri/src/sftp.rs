@@ -108,6 +108,16 @@ pub struct GitCommitFiles {
 }
 
 #[derive(Clone, Serialize)]
+pub struct GitRef {
+    /// 短名，如 master、origin/master、v1.0.0
+    pub name: String,
+    /// branch | remote | tag
+    pub kind: String,
+    /// 指向的提交（annotated tag 已剥离到 commit）
+    pub hash: String,
+}
+
+#[derive(Clone, Serialize)]
 pub struct SearchHit {
     pub path: String,
     pub name: String,
@@ -354,6 +364,10 @@ pub enum SftpJob {
         rev: String,
         reply: oneshot::Sender<Result<GitCommitFiles, String>>,
     },
+    GitRefs {
+        root: String,
+        reply: oneshot::Sender<Result<Vec<GitRef>, String>>,
+    },
     GitDiff {
         root: String,
         from: String,
@@ -558,6 +572,12 @@ pub fn spawn_worker(
                     let handle = handle.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = reply.send(git_files_exec(&handle, &root, &rev).await);
+                    });
+                }
+                SftpJob::GitRefs { root, reply } => {
+                    let handle = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = reply.send(git_refs_exec(&handle, &root).await);
                     });
                 }
                 SftpJob::GitDiff { root, from, to, path, reply } => {
@@ -1976,6 +1996,67 @@ fn parse_name_status(data: &[u8]) -> Vec<GitFileChange> {
     out
 }
 
+pub async fn git_refs_exec<H>(
+    handle: &russh::client::Handle<H>,
+    root: &str,
+) -> Result<Vec<GitRef>, String>
+where
+    H: russh::client::Handler + Send + Sync,
+{
+    let args = "for-each-ref --format=%(refname:short)%x1f%(refname)%x1f%(objecttype)%x1f%(objectname)%x1f%(*objectname) refs/heads refs/remotes refs/tags";
+    let out = git_exec(handle, root, args).await?;
+    if out.code != 0 {
+        let detail = if out.stderr.trim().is_empty() {
+            format!("退出码 {}", out.code)
+        } else {
+            out.stderr.trim().to_string()
+        };
+        return Err(format!("读取分支/标签失败：{detail}"));
+    }
+    Ok(parse_refs(&out.stdout))
+}
+
+fn parse_refs(data: &[u8]) -> Vec<GitRef> {
+    let mut out = Vec::new();
+    for line in String::from_utf8_lossy(data).lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut f = line.splitn(5, '\x1f');
+        let name = f.next().unwrap_or("").trim().to_string();
+        let full = f.next().unwrap_or("").trim();
+        let _objecttype = f.next().unwrap_or("").trim();
+        let object = f.next().unwrap_or("").trim().to_string();
+        // annotated tag 的 objectname 是 tag 对象，*objectname 才是它指向的提交
+        let peeled = f.next().unwrap_or("").trim().to_string();
+        let kind = if full.starts_with("refs/heads/") {
+            "branch"
+        } else if full.starts_with("refs/remotes/") {
+            "remote"
+        } else if full.starts_with("refs/tags/") {
+            "tag"
+        } else {
+            continue;
+        };
+        // origin/HEAD 之类的符号引用没有跳转价值
+        if name.ends_with("/HEAD") {
+            continue;
+        }
+        let hash = if peeled.is_empty() { object } else { peeled };
+        if name.is_empty() || hash.is_empty() {
+            continue;
+        }
+        out.push(GitRef { name, kind: kind.to_string(), hash });
+    }
+    let order = |k: &str| match k {
+        "branch" => 0,
+        "tag" => 1,
+        _ => 2,
+    };
+    out.sort_by(|a, b| order(&a.kind).cmp(&order(&b.kind)).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
 pub async fn git_diff_exec<H>(
     handle: &russh::client::Handle<H>,
     root: &str,
@@ -2477,6 +2558,18 @@ pub async fn sftp_git_files(
     let tx = job_tx(&registry, &sid)?;
     let (r, rx) = oneshot::channel();
     tx.send(SftpJob::GitFiles { root, rev, reply: r }).map_err(|_| "SFTP worker 已退出".to_string())?;
+    rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
+}
+
+#[tauri::command]
+pub async fn sftp_git_refs(
+    registry: State<'_, Mutex<SftpRegistry>>,
+    sid: String,
+    root: String,
+) -> Result<Vec<GitRef>, String> {
+    let tx = job_tx(&registry, &sid)?;
+    let (r, rx) = oneshot::channel();
+    tx.send(SftpJob::GitRefs { root, reply: r }).map_err(|_| "SFTP worker 已退出".to_string())?;
     rx.await.map_err(|_| "SFTP 响应丢失".to_string())?
 }
 
@@ -3106,7 +3199,7 @@ pub fn open_with_editor(
 
 #[cfg(test)]
 mod tests {
-    use super::{bom_encoding, check_rev, encode_text, ext_lower, git_rel, glob_escape, image_mime, local_list, local_mkdir, looks_binary, make_snippet, parse_filter_patterns, parse_git_log, parse_grep_output, parse_name_status, parse_rg_output, regex_escape, shell_quote, trim_incomplete_utf8};
+    use super::{bom_encoding, check_rev, encode_text, ext_lower, git_rel, glob_escape, image_mime, local_list, local_mkdir, looks_binary, make_snippet, parse_filter_patterns, parse_git_log, parse_grep_output, parse_name_status, parse_refs, parse_rg_output, regex_escape, shell_quote, trim_incomplete_utf8};
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -3272,6 +3365,26 @@ mod tests {
         assert_eq!(commits[1].subject, "add thing");
         assert!(commits[1].parents.is_empty());
         assert!(commits[1].refs.is_empty());
+    }
+
+    #[test]
+    fn parses_git_refs_and_peels_annotated_tags() {
+        let data = b"master\x1frefs/heads/master\x1fcommit\x1faaa\x1f\n\
+                     v1.0\x1frefs/tags/v1.0\x1ftag\x1ftagobj\x1fccc\n\
+                     light\x1frefs/tags/light\x1fcommit\x1fbbb\x1f\n\
+                     origin/master\x1frefs/remotes/origin/master\x1fcommit\x1fddd\x1f\n\
+                     origin/HEAD\x1frefs/remotes/origin/HEAD\x1fcommit\x1feee\x1f\n";
+        let refs = parse_refs(data);
+        assert_eq!(refs.len(), 4, "origin/HEAD 应被过滤");
+        assert_eq!(refs[0].name, "master");
+        assert_eq!(refs[0].kind, "branch");
+        assert_eq!(refs[0].hash, "aaa");
+        assert_eq!(refs[1].name, "light");
+        assert_eq!(refs[1].kind, "tag");
+        assert_eq!(refs[1].hash, "bbb");
+        assert_eq!(refs[2].name, "v1.0");
+        assert_eq!(refs[2].hash, "ccc", "annotated tag 应剥离到提交");
+        assert_eq!(refs[3].kind, "remote");
     }
 
     #[test]
