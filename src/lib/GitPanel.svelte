@@ -49,6 +49,8 @@
 
   let selected = $state<string[]>([]);
   let detailCommit = $state<Commit | null>(null);
+  // 单文件模式下默认看文件差异；需要时再切到该提交的完整改动文件列表
+  let showCommitFiles = $state(false);
 
   let files = $state.raw<FileChange[]>([]);
   let filesTruncated = $state(false);
@@ -293,6 +295,7 @@
 
   function resetDetail() {
     detailCommit = null;
+    showCommitFiles = false;
     files = [];
     filesTruncated = false;
     filesError = '';
@@ -335,8 +338,28 @@
     void loadLog();
   }
 
+  async function loadCommitFiles(c: Commit) {
+    files = [];
+    filesTruncated = false;
+    filesError = '';
+    filesLoading = false;
+    const my = ++filesSeq;
+    filesLoading = true;
+    try {
+      const r = await invoke<CommitFiles>('sftp_git_files', { sid, root: trimRoot, rev: c.hash });
+      if (my !== filesSeq) return;
+      files = r.files;
+      filesTruncated = r.truncated;
+    } catch (e) {
+      if (my === filesSeq) filesError = String(e);
+    } finally {
+      if (my === filesSeq) filesLoading = false;
+    }
+  }
+
   async function selectCommit(c: Commit) {
     detailCommit = c;
+    showCommitFiles = false;
     diff = null;
     diffError = '';
     diffTitle = '';
@@ -366,18 +389,24 @@
       return;
     }
 
-    const my = ++filesSeq;
-    filesLoading = true;
-    try {
-      const r = await invoke<CommitFiles>('sftp_git_files', { sid, root: trimRoot, rev: c.hash });
-      if (my !== filesSeq) return;
-      files = r.files;
-      filesTruncated = r.truncated;
-    } catch (e) {
-      if (my === filesSeq) filesError = String(e);
-    } finally {
-      if (my === filesSeq) filesLoading = false;
+    await loadCommitFiles(c);
+  }
+
+  // 单文件模式下查看该提交的完整改动文件列表（改名历史、合并等情况下 diff 可能为空）
+  async function toggleCommitFiles() {
+    const c = detailCommit;
+    if (!c) return;
+    if (showCommitFiles) {
+      await selectCommit(c);
+      return;
     }
+    showCommitFiles = true;
+    diff = null;
+    diffError = '';
+    diffTitle = '';
+    diffLoading = false;
+    diffSeq++;
+    if (!files.length && !filesLoading) await loadCommitFiles(c);
   }
 
   function toggleSelect(c: Commit) {
@@ -613,7 +642,15 @@
           {#if selected.length === 2}
             <button class="primary" onclick={compareSelected}>比较所选两个版本</button>
           {:else if detailCommit}
-            <button class="primary" onclick={() => compareWorking(detailCommit!)}>与工作区比较</button>
+            {#if showCommitFiles}
+              <button class="primary" onclick={() => void toggleCommitFiles()}>返回版本差异</button>
+            {:else}
+              <button class="primary" onclick={() => compareWorking(detailCommit!)}>与工作区比较</button>
+              <button onclick={() => void toggleCommitFiles()}>查看改动文件</button>
+              {#if diff && !diff.text.trim()}
+                <span class="ghint2">当前路径在这个提交中没有变化；若文件改过名，点「查看改动文件」可看该提交的实际改动。</span>
+              {/if}
+            {/if}
           {:else}
             <span class="ghint2">点选提交查看与上一版的差异；勾选两个提交可直接比较</span>
           {/if}
@@ -635,7 +672,7 @@
             {/if}
           </div>
           <DiffView text={diff.text} path={diffPath} />
-        {:else if detailCommit && scope === 'repo'}
+        {:else if detailCommit && (scope === 'repo' || showCommitFiles)}
           <div class="det">
             <div class="dsubj">{detailCommit.subject || '（无提交信息）'}</div>
             <div class="dmeta">
