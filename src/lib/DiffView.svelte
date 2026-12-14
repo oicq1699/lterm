@@ -239,6 +239,7 @@
   let thumbH = $state(12);
   let prevDisabled = $state(true);
   let nextDisabled = $state(true);
+  let curIdx = $state(0);
   let measureSeq = 0;
 
   function navIndexes(): { nextIdx: number; prevIdx: number } {
@@ -260,6 +261,7 @@
     const { nextIdx, prevIdx } = navIndexes();
     prevDisabled = prevIdx < 0;
     nextDisabled = nextIdx < 0;
+    curIdx = Math.max(0, Math.min(markers.length - 1, prevIdx + 1));
   }
 
   async function measure() {
@@ -349,8 +351,9 @@
         <span>旧版本</span>
         <span>新版本</span>
         <div class="dnav">
-          <button type="button" disabled={prevDisabled} onclick={prevDiff} title="上一个差异">↑</button>
-          <button type="button" disabled={nextDisabled} onclick={nextDiff} title="下一个差异">↓</button>
+          <button type="button" disabled={prevDisabled} onclick={prevDiff} title="上一个差异">上一处</button>
+          <span class="dcount">{markers.length ? `${curIdx + 1} / ${markers.length}` : '0 / 0'}</span>
+          <button type="button" disabled={nextDisabled} onclick={nextDiff} title="下一个差异">下一处</button>
         </div>
       </div>
       <div class="body">
@@ -407,21 +410,25 @@
   .diff::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 4px; }
   .diff::-webkit-scrollbar-thumb:hover { background: #4a4a4a; }
   .diff.emptywrap { display: flex; align-items: center; justify-content: center; }
-  .minimap { width: 12px; flex-shrink: 0; position: relative; padding: 0; border: none; border-left: 1px solid #242424;
-    background: #101010; cursor: pointer; }
-  .minimap .tick { position: absolute; left: 2px; right: 2px; height: 3px; border-radius: 1px; pointer-events: none; }
+  .minimap { width: 16px; flex-shrink: 0; position: relative; padding: 0; border: none; border-left: 1px solid #333;
+    background: #111; cursor: pointer; }
+  .minimap:hover { background: #1a1a1a; }
+  .minimap .tick { position: absolute; left: 3px; right: 3px; height: 4px; border-radius: 2px; pointer-events: none; }
   .tick.add { background: #3fb950; }
   .tick.del { background: #f85149; }
   .tick.mix { background: linear-gradient(180deg, #f85149 50%, #3fb950 50%); }
-  .thumb { position: absolute; left: 1px; right: 1px; background: rgba(255, 255, 255, .06);
-    border: 1px solid rgba(255, 255, 255, .14); border-radius: 2px; pointer-events: none; }
-  .dnav { position: absolute; right: 10px; top: 2px; display: flex; gap: 4px; }
-  .dnav button { width: 22px; height: 18px; line-height: 1; padding: 0; background: #232323; border: 1px solid #3a3a3a;
-    color: #bbb; border-radius: 4px; cursor: pointer; font-size: 12px; }
-  .dnav button:hover:not(:disabled) { border-color: #8ab4f8; color: #8ab4f8; }
-  .dnav button:disabled { opacity: .4; cursor: default; }
+  .thumb { position: absolute; left: 1px; right: 1px; background: rgba(255, 255, 255, .10);
+    border: 1px solid rgba(255, 255, 255, .28); border-radius: 2px; pointer-events: none; }
+  .dnav { position: absolute; right: 8px; top: 2px; display: flex; align-items: center; gap: 4px;
+    padding: 1px 4px; background: #262626; border: 1px solid #444; border-radius: 5px; box-shadow: 0 2px 6px rgba(0, 0, 0, .4); }
+  .dnav button { height: 19px; padding: 0 8px; background: #233a5c; border: 1px solid #4c8bf5; color: #cfe1ff;
+    border-radius: 4px; cursor: pointer; font-size: 11.5px; white-space: nowrap; flex-shrink: 0; }
+  .dnav button:hover:not(:disabled) { background: #2c4a73; color: #fff; }
+  .dnav button:disabled { opacity: .35; cursor: default; }
+  .dcount { min-width: 38px; text-align: center; color: #8ab4f8; font-size: 11px; white-space: nowrap; }
   .body { display: flex; flex-direction: column; }
-  .colhead { position: sticky; top: 0; z-index: 2; display: flex; background: #1b1b1b; border-bottom: 1px solid #303030; }
+  .colhead { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; min-height: 25px;
+    background: #1b1b1b; border-bottom: 1px solid #303030; }
   .colhead span { flex: 1 1 50%; min-width: 0; padding: 3px 10px; color: #888; font-size: 11.5px; }
   .colhead span + span { border-left: 1px solid #303030; }
   .pair { display: flex; align-items: stretch; border-bottom: 1px solid #191919; }
