@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { EditorState } from '@codemirror/state';
   import { HighlightStyle, ensureSyntaxTree, syntaxTree, type Language } from '@codemirror/language';
   import { tags, highlightTree } from '@lezer/highlight';
@@ -17,6 +18,8 @@
     | { kind: 'meta'; text: string }
     | { kind: 'hunk'; text: string }
     | { kind: 'pair'; left: Cell; right: Cell };
+  type Block = { start: number; end: number; hasAdd: boolean; hasDel: boolean };
+  type Marker = { offset: number; top: number; kind: 'add' | 'del' | 'mix' };
 
   const MAX_ROWS = 8000;
   // 高亮有成本：超大文件/超长内容直接退回纯文本，保证大 diff 不卡死
@@ -141,9 +144,29 @@
       out.push({ kind: 'meta', text: l });
     }
     flush();
+    // 相邻改动行合成一个块，供上一个/下一个差异和右侧缩略图定位
+    const blocks: Block[] = [];
+    let cur: Block | null = null;
+    for (let i = 0; i < out.length; i++) {
+      const r = out[i];
+      const changed = r.kind === 'pair'
+        && (r.left.kind === 'add' || r.left.kind === 'del' || r.right.kind === 'add' || r.right.kind === 'del');
+      if (!changed) {
+        cur = null;
+        continue;
+      }
+      if (!cur) {
+        cur = { start: i, end: i, hasAdd: false, hasDel: false };
+        blocks.push(cur);
+      }
+      cur.end = i;
+      if (r.left.kind === 'add' || r.right.kind === 'add') cur.hasAdd = true;
+      if (r.left.kind === 'del' || r.right.kind === 'del') cur.hasDel = true;
+    }
     return {
       rows: out,
       cut,
+      blocks,
       leftText: leftLines.join('\n'),
       rightText: rightLines.join('\n'),
       lineCount: Math.max(leftLines.length, rightLines.length),
@@ -208,55 +231,195 @@
       }
     })();
   });
+
+  // ---- 差异导航：上下按钮 + 右侧缩略图 ----
+  let diffEl: HTMLDivElement | undefined = $state();
+  let markers = $state<Marker[]>([]);
+  let thumbTop = $state(0);
+  let thumbH = $state(12);
+  let prevDisabled = $state(true);
+  let nextDisabled = $state(true);
+  let measureSeq = 0;
+
+  function navIndexes(): { nextIdx: number; prevIdx: number } {
+    const st = diffEl?.scrollTop ?? 0;
+    const nextIdx = markers.findIndex((m) => m.offset > st + 24);
+    let prevIdx = -1;
+    for (let i = 0; i < markers.length; i++) {
+      if (markers[i].offset < st - 4) prevIdx = i;
+    }
+    return { nextIdx, prevIdx };
+  }
+
+  function updateScrollUI() {
+    const el = diffEl;
+    if (!el) return;
+    const h = el.clientHeight;
+    const sh = Math.max(1, el.scrollHeight);
+    thumbTop = Math.min(Math.max(0, h - thumbH), Math.max(0, (el.scrollTop / sh) * h));
+    const { nextIdx, prevIdx } = navIndexes();
+    prevDisabled = prevIdx < 0;
+    nextDisabled = nextIdx < 0;
+  }
+
+  async function measure() {
+    const my = ++measureSeq;
+    await tick();
+    if (my !== measureSeq) return;
+    const el = diffEl;
+    if (!el) return;
+    const h = el.clientHeight;
+    const sh = Math.max(1, el.scrollHeight);
+    const dr = el.getBoundingClientRect();
+    const ms: Marker[] = [];
+    for (const b of parsed.blocks) {
+      const row = el.querySelector<HTMLElement>(`[data-drow="${b.start}"]`);
+      if (!row) continue;
+      const rr = row.getBoundingClientRect();
+      const offset = rr.top - dr.top + el.scrollTop;
+      const kind = b.hasAdd && b.hasDel ? 'mix' : b.hasAdd ? 'add' : 'del';
+      ms.push({ offset, top: Math.min(h - 4, Math.max(0, (offset / sh) * h)), kind });
+    }
+    markers = ms;
+    thumbH = Math.max(10, Math.round((h / sh) * h));
+    updateScrollUI();
+  }
+
+  function jumpTo(offset: number) {
+    const el = diffEl;
+    if (!el) return;
+    el.scrollTo({ top: Math.max(0, offset - 8), behavior: 'smooth' });
+  }
+
+  function prevDiff() {
+    const { prevIdx } = navIndexes();
+    if (prevIdx >= 0) jumpTo(markers[prevIdx].offset);
+  }
+
+  function nextDiff() {
+    const { nextIdx } = navIndexes();
+    if (nextIdx >= 0) jumpTo(markers[nextIdx].offset);
+  }
+
+  function onMinimap(e: MouseEvent) {
+    const el = diffEl;
+    if (!el || !markers.length) return;
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    const target = ratio * Math.max(1, el.scrollHeight);
+    let best = 0;
+    for (let i = 1; i < markers.length; i++) {
+      if (Math.abs(markers[i].offset - target) < Math.abs(markers[best].offset - target)) best = i;
+    }
+    jumpTo(markers[best].offset);
+  }
+
+  $effect(() => {
+    // 文本、代码高亮（会改变行高）和滚动容器的挂载都会影响位置测量
+    void text;
+    void parsed.blocks.length;
+    void hl;
+    void diffEl;
+    void measure();
+  });
+
+  // 滚动容器可能因为「没有差异」而晚于组件挂载出现，监听要跟着 diffEl 走
+  $effect(() => {
+    const el = diffEl;
+    if (!el) return;
+    const ro = new ResizeObserver(() => { void measure(); });
+    ro.observe(el);
+    const onScroll = () => updateScrollUI();
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      ro.disconnect();
+      el.removeEventListener('scroll', onScroll);
+    };
+  });
 </script>
 
-<div class="diff">
-  {#if parsed.rows.length === 0}
-    <div class="empty">没有差异（两个版本内容相同）</div>
-  {:else}
-    <div class="colhead">
-      <span>旧版本</span>
-      <span>新版本</span>
-    </div>
-    <div class="body">
-      {#each parsed.rows as r}
-        {#if r.kind === 'meta'}
-          <div class="meta">{r.text || ' '}</div>
-        {:else if r.kind === 'hunk'}
-          <div class="hunkrow">{r.text}</div>
-        {:else}
-          <div class="pair">
-            <div class="side {r.left.kind}">
-              <span class="no">{r.left.no ?? ''}</span>
-              <span class="tx">
-                {#if r.left.text === ''}{' '}
-                {:else if r.left.li != null && hl?.left[r.left.li]}
-                  {#each hl.left[r.left.li].tokens as t}<span class={t.cls}>{t.text}</span>{/each}
-                {:else}{r.left.text}{/if}
-              </span>
+{#if parsed.rows.length === 0}
+  <div class="diffwrap">
+    <div class="diff emptywrap"><div class="empty">没有差异（两个版本内容相同）</div></div>
+  </div>
+{:else}
+  <div class="diffwrap">
+    <div class="diff" bind:this={diffEl}>
+      <div class="colhead">
+        <span>旧版本</span>
+        <span>新版本</span>
+        <div class="dnav">
+          <button type="button" disabled={prevDisabled} onclick={prevDiff} title="上一个差异">↑</button>
+          <button type="button" disabled={nextDisabled} onclick={nextDiff} title="下一个差异">↓</button>
+        </div>
+      </div>
+      <div class="body">
+        {#each parsed.rows as r, i}
+          {#if r.kind === 'meta'}
+            <div class="meta">{r.text || ' '}</div>
+          {:else if r.kind === 'hunk'}
+            <div class="hunkrow">{r.text}</div>
+          {:else}
+            <div class="pair" data-drow={i}>
+              <div class="side {r.left.kind}">
+                <span class="no">{r.left.no ?? ''}</span>
+                <span class="tx">
+                  {#if r.left.text === ''}{' '}
+                  {:else if r.left.li != null && hl?.left[r.left.li]}
+                    {#each hl.left[r.left.li].tokens as t}<span class={t.cls}>{t.text}</span>{/each}
+                  {:else}{r.left.text}{/if}
+                </span>
+              </div>
+              <div class="side {r.right.kind}">
+                <span class="no">{r.right.no ?? ''}</span>
+                <span class="tx">
+                  {#if r.right.text === ''}{' '}
+                  {:else if r.right.ri != null && hl?.right[r.right.ri]}
+                    {#each hl.right[r.right.ri].tokens as t}<span class={t.cls}>{t.text}</span>{/each}
+                  {:else}{r.right.text}{/if}
+                </span>
+              </div>
             </div>
-            <div class="side {r.right.kind}">
-              <span class="no">{r.right.no ?? ''}</span>
-              <span class="tx">
-                {#if r.right.text === ''}{' '}
-                {:else if r.right.ri != null && hl?.right[r.right.ri]}
-                  {#each hl.right[r.right.ri].tokens as t}<span class={t.cls}>{t.text}</span>{/each}
-                {:else}{r.right.text}{/if}
-              </span>
-            </div>
-          </div>
-        {/if}
-      {/each}
+          {/if}
+        {/each}
+      </div>
+      {#if parsed.cut}
+        <div class="cut">差异过长，仅显示前 {MAX_ROWS} 行</div>
+      {/if}
     </div>
-    {#if parsed.cut}
-      <div class="cut">差异过长，仅显示前 {MAX_ROWS} 行</div>
+    {#if markers.length}
+      <button type="button" class="minimap" title="点击跳转到最近的差异" aria-label="差异缩略图" onclick={onMinimap}>
+        <span class="thumb" style:top={`${thumbTop}px`} style:height={`${thumbH}px`}></span>
+        {#each markers as m, i (i)}
+          <span class="tick {m.kind}" style:top={`${m.top}px`}></span>
+        {/each}
+      </button>
     {/if}
-  {/if}
-</div>
+  </div>
+{/if}
 
 <style>
-  .diff { flex: 1; min-height: 0; overflow: auto; background: #141414;
+  .diffwrap { flex: 1; min-height: 0; display: flex; }
+  .diff { flex: 1; min-width: 0; min-height: 0; overflow: auto; background: #141414;
     font-family: ui-monospace, "JetBrains Mono", "Sarasa Mono SC", monospace; font-size: 12px; line-height: 18px; }
+  .diff::-webkit-scrollbar { width: 8px; height: 8px; }
+  .diff::-webkit-scrollbar-track { background: #141414; }
+  .diff::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 4px; }
+  .diff::-webkit-scrollbar-thumb:hover { background: #4a4a4a; }
+  .diff.emptywrap { display: flex; align-items: center; justify-content: center; }
+  .minimap { width: 12px; flex-shrink: 0; position: relative; padding: 0; border: none; border-left: 1px solid #242424;
+    background: #101010; cursor: pointer; }
+  .minimap .tick { position: absolute; left: 2px; right: 2px; height: 3px; border-radius: 1px; pointer-events: none; }
+  .tick.add { background: #3fb950; }
+  .tick.del { background: #f85149; }
+  .tick.mix { background: linear-gradient(180deg, #f85149 50%, #3fb950 50%); }
+  .thumb { position: absolute; left: 1px; right: 1px; background: rgba(255, 255, 255, .06);
+    border: 1px solid rgba(255, 255, 255, .14); border-radius: 2px; pointer-events: none; }
+  .dnav { position: absolute; right: 10px; top: 2px; display: flex; gap: 4px; }
+  .dnav button { width: 22px; height: 18px; line-height: 1; padding: 0; background: #232323; border: 1px solid #3a3a3a;
+    color: #bbb; border-radius: 4px; cursor: pointer; font-size: 12px; }
+  .dnav button:hover:not(:disabled) { border-color: #8ab4f8; color: #8ab4f8; }
+  .dnav button:disabled { opacity: .4; cursor: default; }
   .body { display: flex; flex-direction: column; }
   .colhead { position: sticky; top: 0; z-index: 2; display: flex; background: #1b1b1b; border-bottom: 1px solid #303030; }
   .colhead span { flex: 1 1 50%; min-width: 0; padding: 3px 10px; color: #888; font-size: 11.5px; }
