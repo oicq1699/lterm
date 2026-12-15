@@ -1005,19 +1005,19 @@
       {:else if gitInfo?.is_repo}
         <button class="wgit" onclick={() => openGit(null)} title="查看整个仓库的提交记录">Git 日志</button>
       {/if}
+      {#if histOpen}
+        <button class="whmask" aria-label="关闭历史工作目录" onclick={() => (histOpen = false)}></button>
+        <div class="whist" role="listbox" aria-label="历史工作目录">
+          {#each workdirHist as h (h)}
+            <button class="whitem" class:cur={h === workdir} title={h} onclick={() => applyWorkdir(h)}>
+              <span class="whp">{h}</span>
+              {#if h === workdir}<span class="whcur">当前</span>{/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
     </div>
     {#if workdirErr}<div class="werr">{workdirErr}</div>{/if}
-    {#if histOpen}
-      <button class="whmask" aria-label="关闭历史工作目录" onclick={() => (histOpen = false)}></button>
-      <div class="whist" role="listbox" aria-label="历史工作目录">
-        {#each workdirHist as h (h)}
-          <button class="whitem" class:cur={h === workdir} title={h} onclick={() => applyWorkdir(h)}>
-            <span class="whp">{h}</span>
-            {#if h === workdir}<span class="whcur">当前</span>{/if}
-          </button>
-        {/each}
-      </div>
-    {/if}
     {#if fatal}
       <div class="side-err">
         <div>{fatal}</div>
