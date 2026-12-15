@@ -1742,7 +1742,7 @@
               </select>
             </div>
             <label class="ck"><input type="checkbox" bind:checked={prefShiftEnter} onchange={saveSettingsSoon} /> Shift+Enter 与 Ctrl+Enter 同样处理</label>
-            <div class="hint">终端协议里 Ctrl+Enter / Shift+Enter 和 Enter 是同一字节，opencode 这类 TUI 需要改写才能收到换行。</div>
+            <div class="hint">终端协议里 Ctrl+Enter / Shift+Enter 和 Enter 是同一字节，opencode、pi 这类 TUI 需要改写才能收到换行；应用启用 xterm modifyOtherKeys 时会自动发送对应序列。</div>
             <label class="ck"><input type="checkbox" bind:checked={prefSwapCopyPaste} onchange={saveSettingsSoon} /> 反转 Ctrl+C/V 与 Ctrl+Shift+C/V（Ctrl+C 复制、Ctrl+V 粘贴）</label>
             <div class="hint">反转后 Ctrl+Shift+C 直接给终端发 SIGINT（\x03），Ctrl+Shift+V 发 \x16；不再走应用复制/粘贴。</div>
 

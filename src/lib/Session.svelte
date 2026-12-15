@@ -13,13 +13,6 @@
   import Icon from './Icon.svelte';
   import SftpBrowser from './SftpBrowser.svelte';
 
-  // Ctrl+Enter 的改写目标：ESC+CR 等同 Alt+Enter（绝大多数 TUI 认这个），
-  // CSI 13;5u 是 Kitty 键盘协议的编码，支持它的应用能真正区分出 Ctrl+Enter
-  const CTRL_ENTER_BYTES: Record<string, string> = {
-    newline: '\x1b\r',
-    csiu: '\x1b[13;5u',
-  };
-
   type Props = {
     sessionId: string;
     profileId: string;
@@ -328,6 +321,15 @@
     });
 
     term.open(termHost!);
+    // 跟踪应用启用的 xterm modifyOtherKeys（CSI > 4 ; level m）：
+    // pi 等 TUI 收到 DA 后会开启它，此时 Shift+Enter/Ctrl+Enter 应发 modifyOtherKeys 序列，
+    // 否则默认的 ESC+CR 在 legacy 下会被当作 Alt+Enter（pi 默认绑定为发送跟进消息）。
+    let modifyOtherKeys = 0;
+    const disposeOtherKeys = term.parser.registerCsiHandler({ prefix: '>', final: 'm' }, (params) => {
+      if (params[0] === 4) modifyOtherKeys = typeof params[1] === 'number' ? params[1] : 0;
+      return false;
+    });
+    unlistenAll.push(() => disposeOtherKeys.dispose());
     // 捕获阶段先于 xterm 的处理；面板保留焦点时点终端（焦点没变化）也能收起
     termHost!.addEventListener('pointerdown', hideSftpPanel, true);
     termHost!.addEventListener('focusin', hideSftpPanel);
@@ -386,14 +388,18 @@
       }).catch((e) => { if (imeDbg) console.warn('[ime] write FAIL', String(e)); });
     }
     // Ctrl+Enter / Shift+Enter 在终端协议里和 Enter 是同一字节（\r），TUI 分不出来，
-    // 所以按偏好改写成 Alt+Enter 的 ESC+CR，或 Kitty CSI-u 编码；Shift+Enter 由设置单独开关。
+    // 所以按偏好改写成：csiu=Kitty CSI-u；newline=ESC+CR（等价 Alt+Enter），
+    // 但若应用已启用 xterm modifyOtherKeys，则改发对应的 modifyOtherKeys 序列，
+    // 避免 ESC+CR 在 legacy 下被识别成 Alt+Enter（如 pi 默认把它当作发送跟进消息）。
     const newlineBytesFor = (ev: KeyboardEvent): string | null => {
       if (prefCtrlEnter === 'same') return null;
       const k = ev.key.toLowerCase();
       const ctrlNewline = ev.ctrlKey && !ev.shiftKey && !ev.metaKey && k === 'enter';
       const shiftNewline = prefShiftEnter && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey && k === 'enter';
       if (!ctrlNewline && !shiftNewline) return null;
-      return CTRL_ENTER_BYTES[prefCtrlEnter] ?? '\x1b\r';
+      if (prefCtrlEnter === 'csiu') return shiftNewline ? '\x1b[13;2u' : '\x1b[13;5u';
+      if (modifyOtherKeys >= 2) return shiftNewline ? '\x1b[27;2;13~' : '\x1b[27;5;13~';
+      return '\x1b\r';
     };
     if (helperTa && imeTakeover) {
       const dbgEv = (name: string, e: Event) => {
