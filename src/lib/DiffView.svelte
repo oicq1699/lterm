@@ -5,8 +5,10 @@
   import { tags, highlightTree } from '@lezer/highlight';
   import { languageDescFor } from './cmLanguage';
 
-  type Props = { text: string; path?: string };
-  let { text, path = '' }: Props = $props();
+  type NavState = { total: number; current: number; prevDisabled: boolean; nextDisabled: boolean };
+  type NavCmd = { dir: 'prev' | 'next'; seq: number };
+  type Props = { text: string; path?: string; navCmd?: NavCmd | null; onNav?: (s: NavState) => void };
+  let { text, path = '', navCmd = null, onNav }: Props = $props();
 
   type Cell = {
     no: number | null; text: string; kind: 'ctx' | 'add' | 'del' | 'empty';
@@ -252,9 +254,30 @@
     return { nextIdx, prevIdx };
   }
 
+  let lastNavKey = '';
+  function emitNav() {
+    const s: NavState = {
+      total: markers.length,
+      current: markers.length ? curIdx + 1 : 0,
+      prevDisabled,
+      nextDisabled,
+    };
+    const key = `${s.total}:${s.current}:${s.prevDisabled}:${s.nextDisabled}`;
+    if (key === lastNavKey) return;
+    lastNavKey = key;
+    onNav?.(s);
+  }
+
   function updateScrollUI() {
     const el = diffEl;
-    if (!el) return;
+    if (!el) {
+      markers = [];
+      prevDisabled = true;
+      nextDisabled = true;
+      curIdx = 0;
+      emitNav();
+      return;
+    }
     const h = el.clientHeight;
     const sh = Math.max(1, el.scrollHeight);
     thumbTop = Math.min(Math.max(0, h - thumbH), Math.max(0, (el.scrollTop / sh) * h));
@@ -262,6 +285,7 @@
     prevDisabled = prevIdx < 0;
     nextDisabled = nextIdx < 0;
     curIdx = Math.max(0, Math.min(markers.length - 1, prevIdx + 1));
+    emitNav();
   }
 
   async function measure() {
@@ -269,7 +293,10 @@
     await tick();
     if (my !== measureSeq) return;
     const el = diffEl;
-    if (!el) return;
+    if (!el) {
+      updateScrollUI();
+      return;
+    }
     const h = el.clientHeight;
     const sh = Math.max(1, el.scrollHeight);
     const dr = el.getBoundingClientRect();
@@ -338,6 +365,16 @@
       el.removeEventListener('scroll', onScroll);
     };
   });
+
+  // 导航按钮在 GitPanel 的文件路径行，通过递增的命令序号驱动
+  let lastNavSeq = 0;
+  $effect(() => {
+    const cmd = navCmd;
+    if (!cmd || cmd.seq === lastNavSeq) return;
+    lastNavSeq = cmd.seq;
+    if (cmd.dir === 'prev') prevDiff();
+    else nextDiff();
+  });
 </script>
 
 {#if parsed.rows.length === 0}
@@ -350,11 +387,6 @@
       <div class="colhead">
         <span>旧版本</span>
         <span>新版本</span>
-        <div class="dnav">
-          <button type="button" disabled={prevDisabled} onclick={prevDiff} title="上一个差异">上一处</button>
-          <span class="dcount">{markers.length ? `${curIdx + 1} / ${markers.length}` : '0 / 0'}</span>
-          <button type="button" disabled={nextDisabled} onclick={nextDiff} title="下一个差异">下一处</button>
-        </div>
       </div>
       <div class="body">
         {#each parsed.rows as r, i}
@@ -419,13 +451,6 @@
   .tick.mix { background: linear-gradient(180deg, #f85149 50%, #3fb950 50%); }
   .thumb { position: absolute; left: 1px; right: 1px; background: rgba(255, 255, 255, .10);
     border: 1px solid rgba(255, 255, 255, .28); border-radius: 2px; pointer-events: none; }
-  .dnav { position: absolute; right: 8px; top: 2px; display: flex; align-items: center; gap: 4px;
-    padding: 1px 4px; background: #262626; border: 1px solid #444; border-radius: 5px; box-shadow: 0 2px 6px rgba(0, 0, 0, .4); }
-  .dnav button { height: 19px; padding: 0 8px; background: #233a5c; border: 1px solid #4c8bf5; color: #cfe1ff;
-    border-radius: 4px; cursor: pointer; font-size: 11.5px; white-space: nowrap; flex-shrink: 0; }
-  .dnav button:hover:not(:disabled) { background: #2c4a73; color: #fff; }
-  .dnav button:disabled { opacity: .35; cursor: default; }
-  .dcount { min-width: 38px; text-align: center; color: #8ab4f8; font-size: 11px; white-space: nowrap; }
   .body { display: flex; flex-direction: column; }
   .colhead { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; min-height: 25px;
     background: #1b1b1b; border-bottom: 1px solid #303030; }

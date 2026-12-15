@@ -64,6 +64,21 @@
   let diffLoading = $state(false);
   let diffError = $state('');
   let diffSeq = 0;
+  let diffNav = $state<{ total: number; current: number; prevDisabled: boolean; nextDisabled: boolean }>({
+    total: 0, current: 0, prevDisabled: true, nextDisabled: true,
+  });
+  let navSeq = 0;
+  let navCmd = $state<{ dir: 'prev' | 'next'; seq: number } | null>(null);
+
+  function resetNav() {
+    diffNav = { total: 0, current: 0, prevDisabled: true, nextDisabled: true };
+    navCmd = null;
+  }
+
+  function requestNav(dir: 'prev' | 'next') {
+    navSeq++;
+    navCmd = { dir, seq: navSeq };
+  }
 
   let maximized = $state(false);
   let refs = $state.raw<GitRef[]>([]);
@@ -436,6 +451,7 @@
     diff = null;
     diffTitle = title;
     diffPath = path;
+    resetNav();
     try {
       const out = await load();
       if (my !== diffSeq) return;
@@ -506,6 +522,7 @@
     diffLoading = false;
     diffTitle = '';
     diffSeq++;
+    resetNav();
   }
 
   function resetForOpen() {
@@ -667,11 +684,18 @@
             <span class="dtitle" title={diffTitle}>{diffTitle}</span>
             {#if diff.truncated}<span class="dwarn">输出过大，已截断</span>{/if}
             <span class="gspacer"></span>
+            {#if diffNav.total > 0}
+              <div class="dnavh">
+                <button type="button" disabled={diffNav.prevDisabled} onclick={() => requestNav('prev')} title="上一个差异">上一处</button>
+                <span class="dcount">{diffNav.current} / {diffNav.total}</span>
+                <button type="button" disabled={diffNav.nextDisabled} onclick={() => requestNav('next')} title="下一个差异">下一处</button>
+              </div>
+            {/if}
             {#if scope === 'repo'}
               <button class="dback" onclick={closeDiff}>返回提交详情</button>
             {/if}
           </div>
-          <DiffView text={diff.text} path={diffPath} />
+          <DiffView text={diff.text} path={diffPath} navCmd={navCmd} onNav={(s) => (diffNav = s)} />
         {:else if detailCommit && (scope === 'repo' || showCommitFiles)}
           <div class="det">
             <div class="dsubj">{detailCommit.subject || '（无提交信息）'}</div>
@@ -789,6 +813,13 @@
   .ghint2 { color: #777; font-size: 12px; }
   .det { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px; }
   .dhead { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid #2a2a2a; flex-shrink: 0; }
+  .dnavh { display: flex; align-items: center; gap: 4px; flex-shrink: 0; padding: 1px 4px; background: #262626;
+    border: 1px solid #444; border-radius: 5px; }
+  .dnavh button { height: 20px; padding: 0 9px; background: #233a5c; border: 1px solid #4c8bf5; color: #cfe1ff;
+    border-radius: 4px; cursor: pointer; font-size: 11.5px; white-space: nowrap; }
+  .dnavh button:hover:not(:disabled) { background: #2c4a73; color: #fff; }
+  .dnavh button:disabled { opacity: .35; cursor: default; }
+  .dcount { min-width: 38px; text-align: center; color: #8ab4f8; font-size: 11px; white-space: nowrap; }
   .dtitle { color: #cfe1ff; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; }
   .dwarn { color: #e6a23c; font-size: 11.5px; flex-shrink: 0; }
   .dwarn.trunc { display: block; padding: 6px 2px; }
