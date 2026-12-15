@@ -2194,6 +2194,44 @@ pub fn local_mkdir(path: String) -> Result<(), String> {
     })
 }
 
+fn copy_local_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    let lmd = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    if lmd.file_type().is_symlink() {
+        let target = std::fs::read_link(src).map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(target, dst).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let md = lmd;
+    #[cfg(not(unix))]
+    let md = std::fs::metadata(src).map_err(|e| e.to_string())?;
+    if md.is_dir() {
+        std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            copy_local_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        let _ = std::fs::set_permissions(dst, md.permissions());
+    } else {
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::copy(src, dst).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn local_copy_path(from: String, to: String) -> Result<(), String> {
+    let src = PathBuf::from(&from);
+    let dst = PathBuf::from(&to);
+    if !src.exists() {
+        return Err(format!("源路径不存在: {from}"));
+    }
+    copy_local_tree(&src, &dst).map_err(|e| format!("复制失败：{e}"))
+}
+
 /// 在独立 SSH 连接上建立 SFTP：与终端会话共用 sid，互不干扰。
 #[tauri::command]
 pub async fn sftp_open(
