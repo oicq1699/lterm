@@ -358,12 +358,19 @@
     let fbSentAt = 0;
     // 229 只作**有时效**的证据（每次 229 刷新），绝不永久置位：
     // 否则一次无配对的 229（如切输入法时的 Shift）就会把后续所有按键吞掉。
-    // 这个窗口只用于拦截候选确认用的控制键；可打印字符必须放行——
-    // 中文刚上屏后用户常紧接着敲标点/字母，按时间窗一律拦截会把“中文,”的逗号吞掉。
+    // 组合一旦提交就清掉 229 证据，避免提交后紧接着的真实回车落进残留窗口被吞。
+    // 残留窗口只拦同一次按键事件的同步余波，窗口必须短——
+    // 过宽会把用户提交后快速按下的回车/方向键吃掉。
+    const RESIDUAL_MS = 30;
     const inResidualWindow = () =>
-      Date.now() - last229At < 250 || Date.now() - lastCommitAt < 150;
+      Date.now() - last229At < 250 || Date.now() - lastCommitAt < RESIDUAL_MS;
     const isPrintableKey = (ev: KeyboardEvent) =>
       ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
+    const hasModifier = (ev: KeyboardEvent) =>
+      ev.ctrlKey || ev.shiftKey || ev.altKey || ev.metaKey;
+    const isModifierKey = (ev: KeyboardEvent) =>
+      ev.key === 'Shift' || ev.key === 'Control' || ev.key === 'Alt' || ev.key === 'Meta'
+      || ev.key === 'AltGraph' || ev.key === 'CapsLock';
     let sendQ: Promise<void> = Promise.resolve();
     function sendText(s: string) {
       if (!term || dead) { if (imeDbg) console.warn('[ime] sendText skipped: term?', !!term, 'dead=', dead); return; }
@@ -378,6 +385,16 @@
         if (imeDbg) console.log('[ime] write ok', bytes.length, 'bytes in', Math.max(1, Math.ceil(bytes.length / CHUNK)), 'chunks');
       }).catch((e) => { if (imeDbg) console.warn('[ime] write FAIL', String(e)); });
     }
+    // Ctrl+Enter / Shift+Enter 在终端协议里和 Enter 是同一字节（\r），TUI 分不出来，
+    // 所以按偏好改写成 Alt+Enter 的 ESC+CR，或 Kitty CSI-u 编码；Shift+Enter 由设置单独开关。
+    const newlineBytesFor = (ev: KeyboardEvent): string | null => {
+      if (prefCtrlEnter === 'same') return null;
+      const k = ev.key.toLowerCase();
+      const ctrlNewline = ev.ctrlKey && !ev.shiftKey && !ev.metaKey && k === 'enter';
+      const shiftNewline = prefShiftEnter && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey && k === 'enter';
+      if (!ctrlNewline && !shiftNewline) return null;
+      return CTRL_ENTER_BYTES[prefCtrlEnter] ?? '\x1b\r';
+    };
     if (helperTa && imeTakeover) {
       const dbgEv = (name: string, e: Event) => {
         if (!imeDbg) return;
@@ -407,6 +424,7 @@
         e.stopPropagation();
         compActive = false;
         lastCommitAt = Date.now();
+        last229At = 0;
         const final = (e as CompositionEvent).data || compBuffer;
         compBuffer = '';
         helperTa.value = '';
@@ -425,10 +443,19 @@
       termHost!.addEventListener('keydown', (e) => {
         const ev = e as KeyboardEvent;
         keySeq++;
+        // 换行改写优先于 IME 拦截：输入法激活时 Ctrl+Enter / Shift+Enter 也要稳定发出去
+        const nl = newlineBytesFor(ev);
+        if (nl) {
+          dbgEv('keydown(newline)', ev);
+          ev.stopPropagation(); ev.preventDefault();
+          sendText(nl);
+          return;
+        }
         if (ev.keyCode === 229) {
           // 229 是 IME 处理中的键：xterm 自身也跳过它，但会顺带读取 textarea，
           // 放行会走它的另一条发送路径造成重复，所以始终拦下。
-          last229At = Date.now();
+          // 纯修饰键（切输入法时的 Shift 等）不当作周期证据，否则紧随其后的回车会被吞。
+          if (!isModifierKey(ev)) last229At = Date.now();
           dbgEv('keydown(blocked,229)', ev);
           ev.stopPropagation(); ev.preventDefault();
           return;
@@ -438,10 +465,11 @@
           ev.stopPropagation(); ev.preventDefault();
           return;
         }
-        // 提交后的残留窗口只拦非字符键（候选确认的回车/方向键等），
-        // 以及提交瞬间可能残留的空格（选词键）；标点/字母/数字必须放行
+        // 提交后的残留窗口只拦无修饰键的候选确认键（回车/方向键等），
+        // 以及提交瞬间可能残留的空格（选词键）；标点/字母/数字必须放行，
+        // 带修饰键的是终端快捷键，也不能拦。
         const fastAfterCommit = Date.now() - lastCommitAt < 50;
-        if (inResidualWindow() && (!isPrintableKey(ev) || (ev.key === ' ' && fastAfterCommit))) {
+        if (!hasModifier(ev) && inResidualWindow() && (!isPrintableKey(ev) || (ev.key === ' ' && fastAfterCommit))) {
           dbgEv('keydown(blocked,residual)', ev);
           ev.stopPropagation(); ev.preventDefault();
         }
@@ -487,11 +515,12 @@
         fbSentSeq = keySeq;
         fbSentAt = Date.now();
         lastCommitAt = Date.now();
+        last229At = 0;
         if (imeDbg) console.log('[ime] COMMIT(input)', JSON.stringify(final));
         sendText(final);
       }, true);
       // 失焦即视为组合周期结束，避免 compositionend 缺失时状态卡死
-      helperTa.addEventListener('blur', () => { compActive = false; compBuffer = ''; }, true);
+      helperTa.addEventListener('blur', () => { compActive = false; compBuffer = ''; last229At = 0; }, true);
     }
     // WebGL 渲染器：修复 DOM 渲染器下 TUI 边框竖线断续问题（不可用时自动回退）
     applyRenderer(prefSoftwareRender);
@@ -539,13 +568,11 @@
       }
       if (e.type !== 'keydown') return true;
       const k = e.key.toLowerCase();
-      // Ctrl+Enter / Shift+Enter 在终端协议里和 Enter 是同一字节（\r），TUI 分不出来，
-      // 所以按偏好改写成 Alt+Enter 的 ESC+CR，或 Kitty CSI-u 编码；Shift+Enter 由设置单独开关。
-      const ctrlNewline = e.ctrlKey && !e.shiftKey && !e.metaKey && k === 'enter';
-      const shiftNewline = prefShiftEnter && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && k === 'enter';
-      if ((ctrlNewline || shiftNewline) && prefCtrlEnter !== 'same') {
+      // Linux 下由 termHost 捕获层优先处理（见 newlineBytesFor），这里兜底 Windows/WebView2
+      const nl = newlineBytesFor(e);
+      if (nl) {
         e.preventDefault();
-        sendText(CTRL_ENTER_BYTES[prefCtrlEnter] ?? '\x1b\r');
+        sendText(nl);
         return false;
       }
       if (!e.ctrlKey) return true;
