@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { tick, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { hopPromptLabel, type ChainHop } from '$lib/chainPrompt';
@@ -73,11 +73,14 @@
   let edits = $state<EditInfo[]>([]);
   type MenuState = { x: number; y: number; which: 'local' | 'remote'; entry: Entry };
   let menu = $state<MenuState | null>(null);
+  let emptyMenu = $state<{ x: number; y: number; which: 'local' | 'remote' } | null>(null);
   let menuEl: HTMLDivElement | undefined = $state();
   let unlisten: UnlistenFn[] = [];
 
   type Clip = { side: 'local' | 'remote'; mode: 'copy' | 'cut'; paths: string[] };
   let clip = $state<Clip | null>(null);
+  let renaming = $state<{ side: 'local' | 'remote'; path: string; name: string } | null>(null);
+  let renameEl: HTMLInputElement | undefined = $state();
 
   const FAV_LOCAL_KEY = 'lterm.sftp.fav.local';
   // profileId 在组件生命周期内固定
@@ -105,6 +108,37 @@
     if (which === 'local') localFavs = list;
     else remoteFavs = list;
     try { localStorage.setItem(which === 'local' ? FAV_LOCAL_KEY : FAV_REMOTE_KEY, JSON.stringify(list)); } catch { /* ignore */ }
+  }
+
+  // 上方文件区 / 下方收藏区的垂直比例（默认 7:3），可拖动
+  let favPct = $state(30);
+  try {
+    const saved = Number(localStorage.getItem('lterm.sftp.favPct'));
+    if (Number.isFinite(saved) && saved >= 10 && saved <= 60) favPct = saved;
+  } catch { /* ignore */ }
+  function startFavResize(e: PointerEvent) {
+    e.preventDefault();
+    const el = e.currentTarget as HTMLElement;
+    const area = el.parentElement;
+    const h = Math.max(1, area?.getBoundingClientRect().height ?? 400);
+    const startY = e.clientY;
+    const startPct = favPct;
+    el.setPointerCapture(e.pointerId);
+    document.body.style.userSelect = 'none';
+    const move = (ev: PointerEvent) => {
+      const delta = ((ev.clientY - startY) / h) * 100;
+      favPct = Math.min(60, Math.max(10, startPct - delta));
+    };
+    const end = () => {
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', end);
+      el.removeEventListener('pointercancel', end);
+      document.body.style.userSelect = '';
+      try { localStorage.setItem('lterm.sftp.favPct', String(favPct)); } catch { /* ignore */ }
+    };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
   }
 
   const fmtSize = (n: number) => n >= 1073741824 ? (n / 1073741824).toFixed(2) + 'G'
@@ -200,6 +234,8 @@
   async function loadLocal(path?: string, quiet = false): Promise<boolean> {
     const p = path ?? localPath;
     menu = null;
+    emptyMenu = null;
+    renaming = null;
     try {
       const r = await invoke<{ name: string; path: string; size: number; is_dir: boolean; modified: number }[]>('local_list', { path: p });
       localPath = p;
@@ -214,6 +250,8 @@
   async function loadRemote(path?: string, quiet = false): Promise<boolean> {
     const p = path ?? remotePath;
     menu = null;
+    emptyMenu = null;
+    renaming = null;
     try {
       const r = await invoke<Entry[]>('sftp_list', { sid, path: p });
       remotePath = p;
@@ -351,10 +389,23 @@
     const sel = which === 'local' ? localSel : remoteSel;
     // 右键未选中的行：选择切到这一行；右键已选中的行：保留多选
     if (!sel.has(en.path)) setSel(which, new Set([en.path]), en.path);
+    emptyMenu = null;
     menu = {
       x: Math.max(4, Math.min(e.clientX, window.innerWidth - CTX_W)),
       y: Math.max(4, Math.min(e.clientY, window.innerHeight - CTX_H)),
       which, entry: en,
+    };
+  }
+
+  // 右键空白处：只给「新建目录 / 粘贴」，粘贴到该侧当前目录
+  function openEmptyMenu(e: MouseEvent, which: 'local' | 'remote') {
+    e.preventDefault();
+    e.stopPropagation();
+    menu = null;
+    emptyMenu = {
+      x: Math.max(4, Math.min(e.clientX, window.innerWidth - CTX_W)),
+      y: Math.max(4, Math.min(e.clientY, window.innerHeight - 90)),
+      which,
     };
   }
 
@@ -412,13 +463,16 @@
 
   async function menuPaste() {
     const m = menu;
+    const em = emptyMenu;
     menu = null;
+    emptyMenu = null;
     const c = clip;
-    if (!m || !c || c.side !== m.which) return;
-    const side = m.which;
-    const dest = m.entry.is_dir
-      ? m.entry.path
-      : (side === 'local' ? parentLocal(m.entry.path) : parentPosix(m.entry.path));
+    const which = m?.which ?? em?.which;
+    if (!c || !which || c.side !== which) return;
+    const side = which;
+    const dest = m
+      ? (m.entry.is_dir ? m.entry.path : (side === 'local' ? parentLocal(m.entry.path) : parentPosix(m.entry.path)))
+      : (side === 'local' ? localPath : remotePath);
     const join = side === 'local' ? joinLocal : joinPosix;
     const sepOf = (p: string) => (side === 'local' ? localSep(p) : '/');
     const inside = (parent: string, child: string) => {
@@ -465,8 +519,9 @@
 
   // ---- 其余菜单动作（把原先底部按钮收进右键菜单） ----
   function menuMkdir() {
-    const w = menu?.which;
+    const w = menu?.which ?? emptyMenu?.which;
     menu = null;
+    emptyMenu = null;
     if (w === 'local') void mkdirLocal();
     else if (w === 'remote') void mkdirRemote();
   }
@@ -506,9 +561,8 @@
     const fallback = m.which === 'local' ? localPath : remotePath;
     const targets = favTargets(m.which, fallback);
     const cur = m.which === 'local' ? localFavs : remoteFavs;
-    const allFav = targets.every((t) => cur.includes(t));
-    const next = allFav ? cur.filter((p) => !targets.includes(p)) : [...new Set([...targets, ...cur])];
-    setFavs(m.which, next);
+    const missing = targets.filter((t) => !cur.includes(t));
+    if (missing.length) setFavs(m.which, [...new Set([...missing, ...cur])]);
   }
   function removeFav(which: 'local' | 'remote', path: string) {
     const cur = which === 'local' ? localFavs : remoteFavs;
@@ -520,15 +574,15 @@
   }
 
   $effect(() => {
-    if (!menu) return;
+    if (!menu && !emptyMenu) return;
     // 捕获阶段：菜单开着时点别处、按 Esc、滚动或窗口尺寸变化都要能关
+    const close = () => { menu = null; emptyMenu = null; };
     const away = (e: PointerEvent) => {
       const t = e.target as HTMLElement | null;
       if (menuEl && t && menuEl.contains(t)) return;
-      menu = null;
+      close();
     };
-    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') menu = null; };
-    const close = () => { menu = null; };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
     window.addEventListener('pointerdown', away, true);
     window.addEventListener('keydown', esc, true);
     window.addEventListener('resize', close);
@@ -695,13 +749,33 @@
     const sel = which === 'local' ? localSel : remoteSel;
     if (sel.size !== 1) { error = '请选择一个条目重命名'; return; }
     const p = [...sel][0];
-    const name = prompt('新名称：', base(p)) as string | null;
-    if (!name) return;
+    const en = entriesOf(which).find((e) => e.path === p);
+    if (!en) { error = '请选择一个条目重命名'; return; }
+    menu = null;
+    emptyMenu = null;
+    renaming = { side: which, path: en.path, name: en.name };
+    await tick();
+    renameEl?.focus();
+    renameEl?.select();
+  }
+
+  async function commitRename() {
+    const r = renaming;
+    if (!r) return;
+    renaming = null;
+    const name = r.name.trim();
+    if (!name || name === base(r.path)) return;
+    if (name === '.' || name === '..' || /[\\/]/.test(name)) {
+      error = '名称不能包含路径分隔符，也不能是 . 或 ..';
+      return;
+    }
     try {
-      if (which === 'remote') await invoke('sftp_rename', { sid, from: p, to: joinPosix(parentPosix(p), name) });
-      else await invoke('local_rename', { from: p, to: joinLocal(parentLocal(p), name) });
-      which === 'local' ? await loadLocal() : await loadRemote();
-    } catch (e) { error = String(e); }
+      if (r.side === 'remote') await invoke('sftp_rename', { sid, from: r.path, to: joinPosix(parentPosix(r.path), name) });
+      else await invoke('local_rename', { from: r.path, to: joinLocal(parentLocal(r.path), name) });
+      r.side === 'local' ? await loadLocal() : await loadRemote();
+    } catch (e) {
+      error = String(e);
+    }
   }
 
   // 拖拽上传：Tauri 窗口级事件提供 native 文件路径
@@ -732,7 +806,8 @@
   {#if error}
     <div class="err">{error} <button onclick={() => error = ''} aria-label="关闭提示">✕</button></div>
   {/if}
-  <div class="panes">
+  <div class="workspace">
+  <div class="panes" style:flex={`${100 - favPct} 1 0`}>
     <div class="pane">
       <div class="pathbar">
         <span class="tag">本地</span>
@@ -766,7 +841,8 @@
         <button type="button" class="ch fdate" class:on={localSort.key === 'time'}
                 onclick={() => toggleSort('local', 'time')} title="按修改时间排序（再点切换顺序/倒序）">时间{sortMark(localSort, 'time')}</button>
       </div>
-      <ul role="listbox" aria-label="本地文件列表" onkeydown={(e) => listKey(e, 'local')}>
+      <ul role="listbox" aria-label="本地文件列表" onkeydown={(e) => listKey(e, 'local')}
+          oncontextmenu={(e) => openEmptyMenu(e, 'local')}>
         {#each localView as en (en.path)}
           <li class:selected={localSel.has(en.path)} role="option" aria-selected={localSel.has(en.path)} tabindex={0}
               oncontextmenu={(e) => openMenu(e, 'local', en)}
@@ -778,7 +854,14 @@
               <span class="fperm" title={fmtOctal(en.mode)}>{fmtRwx(en.mode, kindOf(en))}</span>
               <span class="fown" title={`${fmtOwner(en)}:${fmtGroup(en)}`}>{fmtOwner(en)}</span>
             {/if}
-            <span class="fname" title={en.path}>{en.name}</span>
+            {#if renaming && renaming.side === 'local' && renaming.path === en.path}
+              <input class="renamein" bind:this={renameEl} bind:value={renaming.name}
+                     onkeydown={(e) => { e.stopPropagation(); if (e.key === 'Enter') { e.preventDefault(); void commitRename(); } else if (e.key === 'Escape') { e.preventDefault(); renaming = null; } }}
+                     onblur={() => void commitRename()}
+                     onclick={(e) => e.stopPropagation()} onmousedown={(e) => e.stopPropagation()} ondblclick={(e) => e.stopPropagation()} />
+            {:else}
+              <span class="fname" title={en.path}>{en.name}</span>
+            {/if}
             <span class="fsize">{en.is_dir ? '' : fmtSize(en.size)}</span>
             <span class="fdate">{fmtDate(en.modified)}</span>
           </li>
@@ -818,7 +901,8 @@
         <button type="button" class="ch fdate" class:on={remoteSort.key === 'time'}
                 onclick={() => toggleSort('remote', 'time')} title="按修改时间排序（再点切换顺序/倒序）">时间{sortMark(remoteSort, 'time')}</button>
       </div>
-      <ul role="listbox" aria-label="远端文件列表" onkeydown={(e) => listKey(e, 'remote')}>
+      <ul role="listbox" aria-label="远端文件列表" onkeydown={(e) => listKey(e, 'remote')}
+          oncontextmenu={(e) => openEmptyMenu(e, 'remote')}>
         {#each remoteView as en (en.path)}
           <li class:selected={remoteSel.has(en.path)} role="option" aria-selected={remoteSel.has(en.path)} tabindex={0}
               oncontextmenu={(e) => openMenu(e, 'remote', en)}
@@ -830,7 +914,14 @@
               <span class="fperm" title={fmtOctal(en.mode)}>{fmtRwx(en.mode, kindOf(en))}</span>
               <span class="fown" title={`${fmtOwner(en)}:${fmtGroup(en)}`}>{fmtOwner(en)}</span>
             {/if}
-            <span class="fname" title={en.path}>{en.name}</span>
+            {#if renaming && renaming.side === 'remote' && renaming.path === en.path}
+              <input class="renamein" bind:this={renameEl} bind:value={renaming.name}
+                     onkeydown={(e) => { e.stopPropagation(); if (e.key === 'Enter') { e.preventDefault(); void commitRename(); } else if (e.key === 'Escape') { e.preventDefault(); renaming = null; } }}
+                     onblur={() => void commitRename()}
+                     onclick={(e) => e.stopPropagation()} onmousedown={(e) => e.stopPropagation()} ondblclick={(e) => e.stopPropagation()} />
+            {:else}
+              <span class="fname" title={en.path}>{en.name}</span>
+            {/if}
             <span class="fsize">{en.is_dir ? '' : fmtSize(en.size)}</span>
             <span class="fdate">{fmtDate(en.modified)}</span>
           </li>
@@ -840,35 +931,38 @@
       </ul>
     </div>
   </div>
-
-  <div class="favs" aria-label="收藏文件夹">
-    <span class="favlabel">收藏</span>
-    {#if !localFavs.length && !remoteFavs.length}
-      <span class="favempty">右键文件夹可收藏，双击收藏项跳转</span>
-    {:else}
+  <div class="hsplit" role="separator" aria-orientation="horizontal" title="拖动调整收藏区高度"
+       onpointerdown={startFavResize}></div>
+  <div class="favs" style:flex={`${favPct} 1 0`} aria-label="收藏文件夹">
+    <div class="favcol">
+      <div class="favhead">本地收藏</div>
       <div class="favlist">
+        {#if !localFavs.length}<span class="favempty">右键文件夹可收藏，双击跳转</span>{/if}
         {#each localFavs as p (p)}
-          <div class="favchip" title={`本地：${p}`}>
+          <div class="favitem" title={`本地：${p}`}>
             <button type="button" class="favmain" ondblclick={() => openFav('local', p)}
                     onkeydown={(e) => { if (e.key === 'Enter') openFav('local', p); }}
-                    title="双击转到该本地目录">
-              <span class="favtag local">本</span><span class="favp">{p}</span>
-            </button>
+                    title="双击转到该本地目录"><span class="favp">{p}</span></button>
             <button type="button" class="favx" onclick={() => removeFav('local', p)} title="取消收藏" aria-label={`取消收藏 ${p}`}>×</button>
           </div>
         {/each}
+      </div>
+    </div>
+    <div class="favcol">
+      <div class="favhead">远端收藏</div>
+      <div class="favlist">
+        {#if !remoteFavs.length}<span class="favempty">右键文件夹可收藏，双击跳转</span>{/if}
         {#each remoteFavs as p (p)}
-          <div class="favchip" title={`远端：${p}`}>
+          <div class="favitem" title={`远端：${p}`}>
             <button type="button" class="favmain" ondblclick={() => openFav('remote', p)}
                     onkeydown={(e) => { if (e.key === 'Enter') openFav('remote', p); }}
-                    title="双击转到该远端目录">
-              <span class="favtag remote">远</span><span class="favp">{p}</span>
-            </button>
+                    title="双击转到该远端目录"><span class="favp">{p}</span></button>
             <button type="button" class="favx" onclick={() => removeFav('remote', p)} title="取消收藏" aria-label={`取消收藏 ${p}`}>×</button>
           </div>
         {/each}
       </div>
-    {/if}
+    </div>
+  </div>
   </div>
 
   {#if transfers.length}
@@ -930,14 +1024,22 @@
               onclick={() => void menuPaste()}>粘贴</button>
       <button role="menuitem" onclick={() => menuCopy('name')}>复制文件名</button>
       <button role="menuitem" onclick={() => menuCopy('path')}>复制路径</button>
-      <button role="menuitem" onclick={menuFavorite}>
-        {menuFavAll(menu.which, menu.which === 'local' ? localPath : remotePath) ? '取消收藏' : '收藏文件夹'}
-      </button>
+      {#if !menuFavAll(menu.which, menu.which === 'local' ? localPath : remotePath)}
+        <button role="menuitem" onclick={menuFavorite}>收藏文件夹</button>
+      {/if}
       <div class="msep"></div>
       <button role="menuitem" onclick={menuTransfer}>{menu.which === 'local' ? '上传' : '下载'}</button>
       <button role="menuitem" onclick={menuMkdir}>新建目录</button>
       <button role="menuitem" onclick={menuRename} title="重命名选中项（F2）">重命名</button>
       <button role="menuitem" onclick={menuDelete}>删除</button>
+    </div>
+  {:else if emptyMenu}
+    <div class="ctxmenu" role="menu" aria-label="目录操作" bind:this={menuEl}
+         style:left={emptyMenu.x + 'px'} style:top={emptyMenu.y + 'px'}>
+      <button role="menuitem" onclick={menuMkdir}>新建目录</button>
+      <button role="menuitem" class:off={!clip || clip.side !== emptyMenu.which}
+              disabled={!clip || clip.side !== emptyMenu.which}
+              onclick={() => void menuPaste()}>粘贴</button>
     </div>
   {/if}
 </div>
@@ -946,7 +1048,6 @@
   .browser { flex: 1; display: flex; flex-direction: column; min-height: 0; color: #ccc; font-size: 12px; }
   .err { padding: 4px 8px; background: #4a1d1d; color: #f0a0a0; display: flex; justify-content: space-between; }
   .err button { background: none; border: none; color: #f0a0a0; cursor: pointer; }
-  .panes { flex: 1; display: flex; min-height: 0; }
   .pane { flex: 1; display: flex; flex-direction: column; min-width: 0; border-right: 1px solid #2a2a2a; }
   .pane:last-child { border-right: none; }
   .pathbar { display: flex; gap: 3px; padding: 4px; border-bottom: 1px solid #2a2a2a; align-items: center; position: relative; }
@@ -964,6 +1065,8 @@
   .ico.link::after { content: '↗\00FE0E'; position: absolute; right: -2px; bottom: -2px;
     font-size: 9px; line-height: 1; color: #8ab4f8; }
   .fname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .renamein { flex: 1; min-width: 0; background: #1a1a1a; border: 1px solid #4c8bf5; border-radius: 3px; color: #eee;
+    font: inherit; font-size: 12px; padding: 1px 4px; outline: none; }
   .fsize { width: 52px; flex-shrink: 0; text-align: right; color: #888; }
   .fperm { width: 78px; color: #86b386; font-family: monospace; flex-shrink: 0; }
   .fown { width: 88px; color: #8a93a6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 0; }
@@ -977,18 +1080,22 @@
   .colhead .ch.fown { text-align: left; }
   .fdate { width: 76px; flex-shrink: 0; text-align: right; color: #666; }
   .empty { color: #666; padding: 8px; }
-  .favs { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-top: 1px solid #333; background: #1b1b1b; flex-shrink: 0; min-height: 28px; }
-  .favlabel { color: #8ab4f8; font-size: 11px; flex-shrink: 0; }
-  .favempty { color: #777; font-size: 11px; }
-  .favlist { display: flex; gap: 6px; overflow-x: auto; flex: 1; min-width: 0; padding-bottom: 1px; }
-  .favchip { display: flex; align-items: center; flex-shrink: 0; max-width: 300px; background: #242424; border: 1px solid #3a3a3a; border-radius: 5px; overflow: hidden; }
-  .favmain { display: flex; align-items: center; gap: 4px; min-width: 0; background: none; border: none; color: #ccc; font: inherit; font-size: 11.5px; padding: 2px 4px 2px 6px; cursor: pointer; }
+  .workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .panes { display: flex; min-height: 80px; }
+  .hsplit { height: 5px; flex-shrink: 0; cursor: row-resize; background: #262626; border-top: 1px solid #1a1a1a; border-bottom: 1px solid #1a1a1a; }
+  .hsplit:hover, .hsplit:active { background: #4c8bf5; }
+  .favs { display: flex; min-height: 60px; background: #1b1b1b; border-top: 1px solid #333; overflow: hidden; }
+  .favcol { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .favcol + .favcol { border-left: 1px solid #333; }
+  .favhead { flex-shrink: 0; padding: 3px 8px; font-size: 11px; color: #8ab4f8; background: #181818; border-bottom: 1px solid #2a2a2a; }
+  .favlist { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 3px 4px; display: flex; flex-direction: column; gap: 2px; }
+  .favempty { padding: 6px 4px; color: #777; font-size: 11px; }
+  .favitem { display: flex; align-items: center; flex-shrink: 0; background: #242424; border: 1px solid #343434; border-radius: 4px; }
+  .favitem:hover { border-color: #4a4a4a; }
+  .favmain { flex: 1; min-width: 0; display: flex; align-items: center; background: none; border: none; color: #ccc; font: inherit; font-size: 11.5px; padding: 3px 6px; cursor: pointer; text-align: left; }
   .favmain:hover { color: #fff; }
-  .favtag { flex-shrink: 0; font-size: 10px; border-radius: 3px; padding: 0 3px; }
-  .favtag.local { background: #233a5c; color: #a9c8f5; }
-  .favtag.remote { background: #17463f; color: #7fe6d3; }
   .favp { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .favx { background: none; border: none; color: #888; cursor: pointer; padding: 0 5px; font-size: 12px; }
+  .favx { background: none; border: none; color: #888; cursor: pointer; padding: 0 6px; font-size: 12px; flex-shrink: 0; }
   .favx:hover { color: #e57373; }
   .msep { height: 1px; margin: 3px 4px; background: #3a3a3a; }
   .transfers { border-top: 1px solid #333; max-height: 130px; overflow-y: auto; padding: 4px; }
