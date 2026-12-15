@@ -44,9 +44,9 @@
           if (u.docChanged) onChange?.(u.state.doc.toString());
         }),
         EditorView.theme({
-          '&': { height: '100%', backgroundColor: '#161616', fontSize: '12.5px' },
+          '&': { height: '100%', backgroundColor: '#161616', fontSize: 'var(--fe-size, 12.5px)' },
           '.cm-scroller': {
-            fontFamily: 'ui-monospace, "JetBrains Mono", "Sarasa Mono SC", "Microsoft YaHei Mono", monospace',
+            fontFamily: 'var(--fe-font, ui-monospace, "JetBrains Mono", "Sarasa Mono SC", "Microsoft YaHei Mono", monospace)',
             lineHeight: '1.5',
           },
           '.cm-gutters': { backgroundColor: '#1a1a1a', color: '#666', borderRight: '1px solid #2a2a2a' },

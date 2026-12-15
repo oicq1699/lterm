@@ -436,7 +436,8 @@
 <style>
   .diffwrap { flex: 1; min-height: 0; display: flex; }
   .diff { flex: 1; min-width: 0; min-height: 0; overflow: auto; background: #141414;
-    font-family: ui-monospace, "JetBrains Mono", "Sarasa Mono SC", monospace; font-size: 12px; line-height: 18px; }
+    font-family: var(--fe-font, ui-monospace, "JetBrains Mono", "Sarasa Mono SC", monospace);
+    font-size: var(--fe-size, 12px); line-height: calc(var(--fe-size, 12px) * 1.5); }
   .diff::-webkit-scrollbar { width: 8px; height: 8px; }
   .diff::-webkit-scrollbar-track { background: #141414; }
   .diff::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 4px; }

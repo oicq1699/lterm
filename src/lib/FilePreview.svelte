@@ -396,7 +396,8 @@
   .imgwrap.actual img { max-width: none; max-height: none; }
   .cmwrap { flex: 1; min-height: 0; }
   .plaincode { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 12px 16px; white-space: pre; color: #ccc;
-    font-family: ui-monospace, "JetBrains Mono", "Sarasa Mono SC", "Microsoft YaHei Mono", monospace; font-size: 12.5px; line-height: 18px; }
+    font-family: var(--fe-font, ui-monospace, "JetBrains Mono", "Sarasa Mono SC", "Microsoft YaHei Mono", monospace);
+    font-size: var(--fe-size, 12.5px); line-height: 1.5; }
   .banner { padding: 4px 12px; background: #3a2f18; color: #e6c07b; font-size: 12px; border-bottom: 1px solid #4a3c20; flex-shrink: 0; }
   .conflict { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 12px; font-size: 12px;
     background: #3a2f18; color: #e6c07b; border-bottom: 1px solid #4a3c20; flex-shrink: 0; }

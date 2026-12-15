@@ -33,6 +33,21 @@
   const MAX_ROWS_PER_DIR = 3000;
   const MAX_DEPTH = 32;
 
+  // 文本预览/编辑的字号与字体来自主界面设置；本地缓存并跟随 settings-changed 即时更新
+  let fileFontSize = $state(13);
+  let fileFontFamily = $state('');
+  const fileFontCss = $derived(
+    fileFontFamily.trim()
+      ? `"${fileFontFamily.trim().replace(/["\\;{}<>]/g, '')}", JetBrains Mono, Sarasa Mono SC, Microsoft YaHei Mono, monospace`
+      : 'ui-monospace, "JetBrains Mono", "Sarasa Mono SC", "Microsoft YaHei Mono", monospace',
+  );
+  type FileFontPrefs = { fileFontSize?: number; fileFontFamily?: string };
+  function applyFilePrefs(s: FileFontPrefs) {
+    const fz = Number(s.fileFontSize);
+    fileFontSize = Number.isFinite(fz) ? Math.min(32, Math.max(9, Math.round(fz))) : 13;
+    fileFontFamily = typeof s.fileFontFamily === 'string' ? s.fileFontFamily : '';
+  }
+
   let rootEntries = $state.raw<Entry[]>([]);
   let childEntries = $state.raw<Record<string, Entry[]>>({});
   let errors = $state.raw<Record<string, string>>({});
@@ -577,6 +592,10 @@
 
   onMount(() => {
     let un: (() => void) | undefined;
+    let unSettings: (() => void) | undefined;
+    void invoke<FileFontPrefs>('get_settings').then(applyFilePrefs).catch(() => {});
+    listen<FileFontPrefs>('settings-changed', (ev) => applyFilePrefs(ev.payload))
+      .then((fn) => { unSettings = fn; }).catch(() => {});
     listen<{ id: string; ok: boolean; error: string }>('sftp-done', (ev) => {
       const id = ev.payload.id;
       if (!id.startsWith(XFER_PREFIX)) return;
@@ -589,7 +608,7 @@
       if (ev.payload.ok) showToast('传输完成', 1800);
       else showToast(`传输失败：${ev.payload.error}`, 6000);
     }).then((fn) => { un = fn; }).catch(() => {});
-    return () => un?.();
+    return () => { un?.(); unSettings?.(); };
   });
 
   const ctxItems = $derived.by(() => (ctx ? selectedItems() : []));
@@ -968,7 +987,7 @@
   });
 </script>
 
-<div class="wrap">
+<div class="wrap" style={`--fe-size: ${fileFontSize}px; --fe-font: ${fileFontCss}`}>
   <aside class="side" style:width={`${sideW}px`}>
     <div class="side-head">
       <span class="ttl">远程文件</span>

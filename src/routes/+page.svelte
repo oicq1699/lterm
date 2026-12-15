@@ -92,12 +92,14 @@
   }
 
   // ---- 偏好（持久化到 data/settings.json，首次自动迁移旧 localStorage 值）----
-  type Settings = { fontFamily: string; fontSize: number; copyOnSelect: boolean; confirmMultiLine: boolean; asideHidden: boolean; contextMenu: boolean; collapsedFolders: string[]; ctrlEnter: string; shiftEnter: boolean; palette: string; bright: number; confirmClose: boolean; compactList: boolean; sftpHist: number; confirmSftpDelete: boolean; confirmSftpOverwrite: boolean; editCmd: string; checkUpdate: boolean; skipUpdate: string; sftpWindow: string; swapCopyPaste: boolean; softwareRender: boolean };
+  type Settings = { fontFamily: string; fontSize: number; fileFontSize: number; fileFontFamily: string; copyOnSelect: boolean; confirmMultiLine: boolean; asideHidden: boolean; contextMenu: boolean; collapsedFolders: string[]; ctrlEnter: string; shiftEnter: boolean; palette: string; bright: number; confirmClose: boolean; compactList: boolean; sftpHist: number; confirmSftpDelete: boolean; confirmSftpOverwrite: boolean; editCmd: string; checkUpdate: boolean; skipUpdate: string; sftpWindow: string; swapCopyPaste: boolean; softwareRender: boolean };
   let prefCopyOnSelect = $state(true);
   let prefConfirmMultiLine = $state(true);
   let prefContextMenu = $state(true);
   let fontSize = $state(14);
   let fontFamily = $state('');
+  let fileFontSize = $state(13);
+  let fileFontFamily = $state('');
   let fontList = $state<string[] | null>(null);
   let showSettings = $state(false);
   let showAside = $state(true);
@@ -167,7 +169,7 @@
     if (!settingsLoaded) return;
     try {
       await invoke('set_settings', { settings: {
-        fontFamily, fontSize, copyOnSelect: prefCopyOnSelect,
+        fontFamily, fontSize, fileFontSize, fileFontFamily, copyOnSelect: prefCopyOnSelect,
         confirmMultiLine: prefConfirmMultiLine, asideHidden: !showAside,
         contextMenu: prefContextMenu,
         collapsedFolders, ctrlEnter: prefCtrlEnter, shiftEnter: prefShiftEnter,
@@ -1169,6 +1171,8 @@
       }
       fontFamily = s.fontFamily;
       fontSize = s.fontSize;
+      fileFontSize = Math.min(32, Math.max(9, s.fileFontSize || 13));
+      fileFontFamily = s.fileFontFamily ?? '';
       showAside = !s.asideHidden;
       prefCopyOnSelect = s.copyOnSelect;
       prefConfirmMultiLine = s.confirmMultiLine;
@@ -1267,6 +1271,16 @@
 
   function setFontFamily(v: string) {
     fontFamily = v;
+    saveSettingsSoon();
+  }
+
+  function setFileFont(size: number) {
+    fileFontSize = Math.min(32, Math.max(9, Math.round(size)));
+    saveSettingsSoon();
+  }
+
+  function setFileFontFamily(v: string) {
+    fileFontFamily = v;
     saveSettingsSoon();
   }
 
@@ -1641,6 +1655,19 @@
                 {#each (fontList ?? []) as f (f)}<option value={f}></option>{/each}
               </datalist>
             </div>
+            <div class="srow">
+              <span class="lbl">文件字号</span>
+              <button onclick={() => setFileFont(fileFontSize - 1)}>−</button>
+              <span class="num">{fileFontSize}</span>
+              <button onclick={() => setFileFont(fileFontSize + 1)}>＋</button>
+            </div>
+            <div class="srow">
+              <span class="lbl">文件字体</span>
+              <input class="fontin" list="fontlist" placeholder="默认（留空）" value={fileFontFamily}
+                     aria-label="远程文件浏览器字体"
+                     onchange={(e) => setFileFontFamily((e.target as HTMLInputElement).value)} />
+            </div>
+            <div class="hint">远程文件浏览器里文本预览、编辑与 Git 差异比较使用的字号/字体；改动即时生效并保存。</div>
             <div class="srow">
               <span class="lbl">配色</span>
               <select class="ctlsel" bind:value={prefPalette} onchange={saveSettingsSoon}>

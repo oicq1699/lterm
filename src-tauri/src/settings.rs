@@ -2,13 +2,17 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub font_family: String,
     pub font_size: u32,
+    /// 远程文件浏览器文本预览/编辑字号（px）
+    pub file_font_size: u32,
+    /// 远程文件浏览器文本预览/编辑字体，空串=默认等宽字体
+    pub file_font_family: String,
     pub copy_on_select: bool,
     pub confirm_multi_line: bool,
     pub aside_hidden: bool,
@@ -53,6 +57,8 @@ impl Default for Settings {
         Self {
             font_family: String::new(),
             font_size: 14,
+            file_font_size: 13,
+            file_font_family: String::new(),
             copy_on_select: true,
             confirm_multi_line: true,
             aside_hidden: false,
@@ -108,8 +114,14 @@ pub fn get_settings(store: State<'_, Mutex<AppSettings>>) -> Settings {
 }
 
 #[tauri::command]
-pub fn set_settings(store: State<'_, Mutex<AppSettings>>, settings: Settings) -> Result<(), String> {
-    store.lock().unwrap().set(settings)
+pub fn set_settings(
+    app: AppHandle,
+    store: State<'_, Mutex<AppSettings>>,
+    settings: Settings,
+) -> Result<(), String> {
+    store.lock().unwrap().set(settings.clone())?;
+    let _ = app.emit("settings-changed", &settings);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -127,6 +139,8 @@ mod tests {
         .unwrap();
         let st = AppSettings::load(&dir).unwrap();
         assert_eq!(st.inner.font_size, 16);
+        assert_eq!(st.inner.file_font_size, 13, "老配置缺 fileFontSize 应取默认值");
+        assert_eq!(st.inner.file_font_family, "", "老配置缺 fileFontFamily 应默认为空");
         assert_eq!(st.inner.ctrl_enter, "newline", "老配置缺字段应取默认值");
         assert!(st.inner.shift_enter, "老配置缺 shiftEnter 应默认与 Ctrl+Enter 同处理");
         assert_eq!(st.inner.palette, "tango", "老配置缺 palette 应取默认值");
