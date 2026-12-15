@@ -10,6 +10,7 @@
   import { readText } from '@tauri-apps/plugin-clipboard-manager';
   import '@xterm/xterm/css/xterm.css';
   import { termTheme } from './termPalette';
+  import Icon from './Icon.svelte';
   import SftpBrowser from './SftpBrowser.svelte';
 
   // Ctrl+Enter 的改写目标：ESC+CR 等同 Alt+Enter（绝大多数 TUI 认这个），
@@ -727,7 +728,7 @@
             title={prefSftpWindow === 'window' ? 'SFTP 独立窗口'
               : sftpActiveTransfers > 0 ? `${sftpActiveTransfers} 个传输进行中` : '文件传输面板'}>📁</button>
     <button class="ptool" onmousedown={noFocus} onclick={() => void openFilesWindow()}
-            disabled={filesOpening} title="远程文件浏览器（独立窗口）" aria-label="远程文件浏览器">🗂</button>
+            disabled={filesOpening} title="远程文件浏览器（独立窗口）" aria-label="远程文件浏览器"><Icon name="files" size={16} /></button>
     <button class="ptool" class:open={showFwd} onmousedown={noFocus} onclick={() => showFwd = !showFwd} title="端口转发面板">⇄</button>
   </div>
   {/if}
@@ -766,6 +767,7 @@
   .sftp-head span { flex: 1; }
   .sftp-head button { background: none; border: none; color: #999; cursor: pointer; }
   .ptool { width: 100%; box-sizing: border-box; text-align: center; background: #222c; border: 1px solid #3a3a3a; color: #8ab4f8; cursor: pointer; border-radius: 6px; padding: 3px 0; font-size: 13px; }
+  .ptool :global(svg) { display: block; margin: 0 auto; }
   .ptool.open { color: #101010; background: #8ab4f8; }
   .ptool.busy { position: relative; }
   .ptool.busy::after { content: ''; position: absolute; top: 1px; right: 2px; width: 6px; height: 6px; border-radius: 50%; background: #4fd6be; }
