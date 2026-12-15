@@ -110,6 +110,8 @@
   let selAnchor = $state<string | null>(null);
   let ctx = $state<CtxState | null>(null);
   let ctxEl: HTMLDivElement | undefined = $state();
+  let renaming = $state<{ path: string; name: string } | null>(null);
+  let renameEl: HTMLInputElement | undefined = $state();
   let clipboard = $state<Clipboard | null>(null);
   let picker = $state<PickerState | null>(null);
   let toast = $state('');
@@ -406,6 +408,21 @@
     return dir.endsWith(sep) ? `${dir}${name}` : `${dir}${sep}${name}`;
   }
 
+  // 相对工作目录计算 POSIX 路径（也处理位于工作目录之外的项）
+  function relPath(base: string, target: string): string {
+    const norm = (p: string) => p.replace(/\/+/g, '/').replace(/\/$/, '') || '/';
+    const b = norm(base);
+    const t = norm(target);
+    if (b === t) return '.';
+    const bp = b.split('/').filter(Boolean);
+    const tp = t.split('/').filter(Boolean);
+    let i = 0;
+    while (i < bp.length && i < tp.length && bp[i] === tp[i]) i++;
+    const up = bp.slice(i).map(() => '..');
+    const down = tp.slice(i);
+    return [...up, ...down].join('/') || '.';
+  }
+
   function targetDirOf(row: Row): string {
     return row.isDir ? row.path : parentDirOf(row.path);
   }
@@ -422,12 +439,70 @@
     if (!selectedPaths.has(row.path)) selectOnly(row.path);
     else activePath = row.path;
     const mw = 200;
-    const mh = 250;
+    const mh = 340;
     ctx = {
       x: Math.min(e.clientX, window.innerWidth - mw),
       y: Math.min(e.clientY, window.innerHeight - mh),
       row,
     };
+  }
+
+  async function menuRename() {
+    const items = selectedItems();
+    ctx = null;
+    if (items.length !== 1) return;
+    const it = items[0];
+    renaming = { path: it.path, name: it.name };
+    await tick();
+    renameEl?.focus();
+    renameEl?.select();
+  }
+
+  async function commitRename() {
+    const r = renaming;
+    if (!r) return;
+    renaming = null;
+    const name = r.name.trim();
+    if (!name || name === baseName(r.path)) return;
+    if (name === '.' || name === '..' || /[\\/]/.test(name)) {
+      showToast('名称不能包含路径分隔符，也不能是 . 或 ..', 5000);
+      return;
+    }
+    const parent = parentDirOf(r.path);
+    const to = joinRemote(parent, name);
+    try {
+      await invoke('sftp_rename', { sid, from: r.path, to });
+    } catch (e) {
+      showToast(`重命名失败：${e}`, 5000);
+      return;
+    }
+    const remap = (p: string) => (p === r.path ? to : p.startsWith(r.path + '/') ? to + p.slice(r.path.length) : p);
+    fileTabs = fileTabs.map((t) => {
+      const np = remap(t.path);
+      return np === t.path ? t : { ...t, path: np, name: t.path === r.path ? name : t.name };
+    });
+    if (activePath) activePath = remap(activePath);
+    if (selAnchor) selAnchor = remap(selAnchor);
+    if (selectedPaths.size) {
+      const next = [...selectedPaths].map(remap);
+      selectedPaths.clear();
+      for (const p of next) selectedPaths.add(p);
+    }
+    if (expanded.has(r.path)) expanded.delete(r.path);
+    for (const k of [...expanded]) if (k.startsWith(r.path + '/')) expanded.delete(k);
+    const stale = Object.keys(childEntries).filter((k) => k === r.path || k.startsWith(r.path + '/'));
+    if (stale.length) {
+      const next: Record<string, Entry[]> = { ...childEntries };
+      for (const k of stale) delete next[k];
+      childEntries = next;
+    }
+    if (workdir && (workdir === r.path || workdir.startsWith(r.path + '/'))) {
+      const wd = remap(workdir);
+      workdirHist = workdirHist.map((p) => (p === r.path || p.startsWith(r.path + '/') ? remap(p) : p));
+      await checkWorkdir(wd, { persist: true });
+    }
+    await refreshDirs([parent]);
+    showToast(`已重命名为 ${name}`);
   }
 
   function menuSetClipboard(mode: 'copy' | 'cut') {
@@ -444,6 +519,19 @@
     if (!items.length) return;
     invoke('clipboard_write', { text: items.map((x) => x.name).join('\n') })
       .then(() => showToast(`已复制 ${items.length} 个文件名`))
+      .catch((e) => showToast(`复制失败：${e}`, 5000));
+  }
+
+  function menuCopyPath(kind: 'abs' | 'rel') {
+    const items = selectedItems();
+    ctx = null;
+    if (!items.length) return;
+    if (kind === 'rel' && !workdir) return;
+    const text = kind === 'abs'
+      ? items.map((x) => x.path).join('\n')
+      : items.map((x) => relPath(workdir, x.path)).join('\n');
+    invoke('clipboard_write', { text })
+      .then(() => showToast(kind === 'abs' ? `已复制 ${items.length} 个文件路径` : `已复制 ${items.length} 个相对路径`))
       .catch((e) => showToast(`复制失败：${e}`, 5000));
   }
 
@@ -662,6 +750,7 @@
     selectedPaths.clear();
     selAnchor = null;
     ctx = null;
+    renaming = null;
     await init();
     if (workdir) await revealDir(workdir);
   }
@@ -1049,6 +1138,19 @@
         {#each rows as row}
           {#if row.note}
             <div class="row note" style:padding-left={`${8 + row.depth * 14}px`}>{row.name}</div>
+          {:else if renaming?.path === row.path}
+            <div class="row editing" style:padding-left={`${8 + row.depth * 14}px`}>
+              <span class="tw">{row.isDir && row.path !== '/' ? (expanded.has(row.path) ? '▾' : '▸') : ''}</span>
+              <span class="ic">{row.isDir ? '📁' : '📄'}</span>
+              <input class="renamein" bind:this={renameEl} bind:value={renaming.name}
+                     aria-label="新名称"
+                     onkeydown={(e) => {
+                       if (e.key === 'Enter') { e.preventDefault(); void commitRename(); }
+                       else if (e.key === 'Escape') { e.preventDefault(); renaming = null; }
+                     }}
+                     onblur={() => void commitRename()} />
+              {#if row.isLink}<span class="lk">↗</span>{/if}
+            </div>
           {:else}
             <button type="button" role="treeitem" aria-level={row.depth + 1}
                     aria-selected={selectedPaths.has(row.path)}
@@ -1235,10 +1337,17 @@
   {#if ctx}
     <div class="tctx" bind:this={ctxEl} role="menu" aria-label="文件操作"
          style:left={`${ctx.x}px`} style:top={`${ctx.y}px`}>
+      <button role="menuitem" disabled={ctxItems.length !== 1} onclick={() => void menuRename()}>重命名</button>
+      <div class="tsep"></div>
       <button role="menuitem" disabled={!ctxItems.length} onclick={() => menuSetClipboard('copy')}>复制</button>
       <button role="menuitem" disabled={!ctxItems.length} onclick={() => menuSetClipboard('cut')}>剪切</button>
       <button role="menuitem" disabled={!clipboard} onclick={() => void doPaste()}>粘贴</button>
+      <div class="tsep"></div>
       <button role="menuitem" disabled={!ctxItems.length} onclick={menuCopyNames}>复制文件名</button>
+      <button role="menuitem" disabled={!ctxItems.length} onclick={() => menuCopyPath('abs')}>复制文件路径</button>
+      <button role="menuitem" disabled={!ctxItems.length || !workdir}
+              title={workdir ? `相对 ${workdir}` : '先设置工作目录'}
+              onclick={() => menuCopyPath('rel')}>复制相对路径</button>
       <div class="tsep"></div>
       <button role="menuitem" disabled={!ctxItems.length} onclick={menuDownload}>下载</button>
       <button role="menuitem" onclick={menuUpload}>上传</button>
@@ -1323,6 +1432,9 @@
   .row.active { background: #22304a; color: #cfe1ff; }
   .row.selected { background: #22304a; color: #cfe1ff; }
   .row.active.selected { box-shadow: inset 0 0 0 1px #4c8bf5; }
+  .row.editing { background: #22304a; box-shadow: inset 0 0 0 1px #4c8bf5; }
+  .renamein { flex: 1; min-width: 0; background: #1a1a1a; border: 1px solid #4c8bf5; border-radius: 3px; color: #eee;
+    font: inherit; font-size: 12px; padding: 1px 4px; outline: none; }
   .row.root { color: #999; }
   .row.note { color: #777; font-style: italic; cursor: default; }
   .row.note:hover { background: none; }
