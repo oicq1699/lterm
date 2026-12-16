@@ -426,6 +426,13 @@
     } catch (e) { error = String(e); }
   }
 
+  function menuOpenLocalExplorer() {
+    const m = menu;
+    menu = null;
+    if (!m || m.which !== 'local') return;
+    invoke('open_in_file_manager', { path: m.entry.path }).catch((e) => { error = String(e); });
+  }
+
   function menuCopy(kind: 'name' | 'path') {
     const m = menu;
     if (!m) return;
@@ -1017,6 +1024,9 @@
       <button role="menuitem" class:off={menu.entry.is_dir} disabled={menu.entry.is_dir}
               title={menu.entry.is_dir ? '目录不能编辑' : '用外部编辑器打开'}
               onclick={menuEdit}>编辑（文本）</button>
+      {#if menu.which === 'local'}
+        <button role="menuitem" onclick={menuOpenLocalExplorer}>在资源管理器中打开</button>
+      {/if}
       <div class="msep"></div>
       <button role="menuitem" onclick={() => menuClip('copy')}>复制</button>
       <button role="menuitem" onclick={() => menuClip('cut')}>剪切</button>

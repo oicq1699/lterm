@@ -210,6 +210,7 @@ pub fn run() {
             sftp::sftp_edit_end,
             sftp::sftp_edit_list,
             sftp::open_with_editor,
+            sftp::open_in_file_manager,
             sftp::local_list,
             sftp::local_remove,
             sftp::local_rename,

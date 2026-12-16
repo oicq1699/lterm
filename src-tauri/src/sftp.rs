@@ -3283,6 +3283,31 @@ pub fn open_with_editor(
     Ok(())
 }
 
+/// 用系统文件管理器打开本地路径：目录直接打开；文件定位到所在目录并尽量选中。
+/// 各平台由 tauri-plugin-opener 分别调用 Explorer / Finder / FileManager1。
+#[tauri::command]
+pub async fn open_in_file_manager(path: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(&path);
+    match std::fs::metadata(&p) {
+        Ok(m) if m.is_dir() => {
+            tauri_plugin_opener::open_path(&p, None::<&str>).map_err(|e| e.to_string())
+        }
+        Ok(_) => match tauri_plugin_opener::reveal_item_in_dir(&p) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // 部分 Linux 文件管理器不支持 FileManager1，退回打开所在目录
+                match p.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => {
+                        tauri_plugin_opener::open_path(parent, None::<&str>).map_err(|e2| e2.to_string())
+                    }
+                    _ => Err(e.to_string()),
+                }
+            }
+        },
+        Err(e) => Err(format!("路径不存在或无法访问: {e}")),
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
