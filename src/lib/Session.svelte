@@ -389,8 +389,9 @@
     }
     // Ctrl+Enter / Shift+Enter 在终端协议里和 Enter 是同一字节（\r），TUI 分不出来，
     // 所以按偏好改写成：csiu=Kitty CSI-u；newline=ESC+CR（等价 Alt+Enter），
-    // 但若应用已启用 xterm modifyOtherKeys，则改发对应的 modifyOtherKeys 序列，
-    // 避免 ESC+CR 在 legacy 下被识别成 Alt+Enter（如 pi 默认把它当作发送跟进消息）。
+    // 但若应用已启用 xterm modifyOtherKeys，则改发 Shift+Enter 序列（pi 等 TUI 只把
+    // Shift+Enter/Ctrl+J 绑成换行，Ctrl+Enter 未绑定时会被忽略；ESC+CR 在 pi 里则是
+    // Alt+Enter，会触发“发送跟进消息”）。
     const newlineBytesFor = (ev: KeyboardEvent): string | null => {
       if (prefCtrlEnter === 'same') return null;
       const k = ev.key.toLowerCase();
@@ -398,7 +399,7 @@
       const shiftNewline = prefShiftEnter && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey && k === 'enter';
       if (!ctrlNewline && !shiftNewline) return null;
       if (prefCtrlEnter === 'csiu') return shiftNewline ? '\x1b[13;2u' : '\x1b[13;5u';
-      if (modifyOtherKeys >= 2) return shiftNewline ? '\x1b[27;2;13~' : '\x1b[27;5;13~';
+      if (modifyOtherKeys >= 2) return '\x1b[27;2;13~';
       return '\x1b\r';
     };
     if (helperTa && imeTakeover) {
