@@ -387,6 +387,158 @@
         if (imeDbg) console.log('[ime] write ok', bytes.length, 'bytes in', Math.max(1, Math.ceil(bytes.length / CHUNK)), 'chunks');
       }).catch((e) => { if (imeDbg) console.warn('[ime] write FAIL', String(e)); });
     }
+
+    // ---- 内联图片（OSC 1337 / iTerm2 协议） ----
+    // xterm.js 没有内联图片支持：在 .xterm-screen 上叠一层 pointer-events:none 的图层，
+    // 解析应用发来的 OSC 1337;File=... 并按当时的光标位置放置 <img>。
+    // 本地终端已给子进程设置 PI_IMAGE_PROTOCOL=iterm2，pi 会走这条路径渲染图片。
+    const xtermScreen = term.element?.querySelector<HTMLElement>('.xterm-screen');
+    let scanProtoOutput: ((bytes: Uint8Array) => void) | undefined;
+    if (xtermScreen) {
+      const gfxLayer = document.createElement('div');
+      gfxLayer.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;overflow:hidden;pointer-events:none;z-index:4;';
+      xtermScreen.appendChild(gfxLayer);
+      type GfxDim = { kind: 'cells' | 'px' | 'auto'; value: number };
+      type GfxImage = { el: HTMLImageElement; row: number; col: number; w: GfxDim; h: GfxDim; rows: number };
+      const gfxImages = new Set<GfxImage>();
+      const parseGfxDim = (v: string | undefined): GfxDim => {
+        if (!v || v === 'auto') return { kind: 'auto', value: 0 };
+        const px = /^([0-9.]+)px$/i.exec(v);
+        if (px) return { kind: 'px', value: Number(px[1]) };
+        const pct = /^([0-9.]+)%$/.exec(v);
+        if (pct) return { kind: 'auto', value: 0 };
+        const num = Number(v);
+        return Number.isFinite(num) && num > 0 ? { kind: 'cells', value: num } : { kind: 'auto', value: 0 };
+      };
+      const gfxCellSize = () => {
+        const cols = term?.cols || 1, rows = term?.rows || 1;
+        const w = parseFloat(xtermScreen.style.width) || xtermScreen.clientWidth || cols * 9;
+        const h = parseFloat(xtermScreen.style.height) || xtermScreen.clientHeight || rows * 17;
+        return { w: w / cols, h: h / rows };
+      };
+      // xterm.js 会吞掉 CSI 16t（单元格像素尺寸查询）且不回复，这里从原始输出流里识别并上报
+      const latin1 = new TextDecoder('latin1');
+      let protoTail = '';
+      scanProtoOutput = (bytes) => {
+        if (!protoTail && bytes.indexOf(0x1b) < 0) return;
+        const scan = protoTail + latin1.decode(bytes);
+        const hits = scan.split('\x1b[16t').length - 1;
+        if (hits > 0) {
+          const { w, h } = gfxCellSize();
+          const reply = `\x1b[6;${Math.max(1, Math.round(h))};${Math.max(1, Math.round(w))}t`;
+          for (let i = 0; i < hits; i++) sendText(reply);
+        }
+        protoTail = scan.slice(-4);
+      };
+      const layoutGfx = () => {
+        if (!term) return;
+        const { w: cw, h: ch } = gfxCellSize();
+        const viewTop = term.buffer.active.viewportY;
+        const totalW = cw * term.cols;
+        for (const im of gfxImages) {
+          im.el.style.left = `${im.col * cw}px`;
+          im.el.style.top = `${(im.row - viewTop) * ch}px`;
+          let wpx: number;
+          if (im.w.kind === 'cells') wpx = im.w.value * cw;
+          else if (im.w.kind === 'px') wpx = im.w.value;
+          else wpx = Math.min(im.el.naturalWidth || totalW, totalW);
+          im.el.style.width = `${wpx}px`;
+          let hpx: number | null = null;
+          if (im.h.kind === 'cells') hpx = im.h.value * ch;
+          else if (im.h.kind === 'px') hpx = im.h.value;
+          if (hpx != null) im.el.style.height = `${hpx}px`;
+          else {
+            im.el.style.height = 'auto';
+            if (im.el.naturalWidth > 0 && wpx > 0) hpx = (wpx * im.el.naturalHeight) / im.el.naturalWidth;
+          }
+          im.rows = Math.max(1, Math.ceil((hpx ?? ch) / ch));
+        }
+      };
+      const removeGfx = (im: GfxImage) => { gfxImages.delete(im); im.el.remove(); };
+      const clearGfx = () => { for (const im of [...gfxImages]) removeGfx(im); };
+      const clearGfxRow = (row: number) => {
+        for (const im of [...gfxImages]) if (im.row === row) removeGfx(im);
+      };
+      const imageMime = (b64: string) =>
+        b64.startsWith('/9j/') ? 'image/jpeg'
+        : b64.startsWith('iVBORw0KGgo') ? 'image/png'
+        : b64.startsWith('R0lGOD') ? 'image/gif'
+        : b64.startsWith('UklGR') ? 'image/webp'
+        : b64.startsWith('Qk') ? 'image/bmp'
+        : 'image/png';
+      const drawItermImage = (data: string) => {
+        if (!term || !data.startsWith('File=')) return;
+        const colon = data.indexOf(':');
+        if (colon < 0) return;
+        const ps = data.slice(5, colon);
+        const b64 = data.slice(colon + 1);
+        if (!b64) return;
+        const params: Record<string, string> = {};
+        for (const kv of ps.split(';')) {
+          const eq = kv.indexOf('=');
+          if (eq > 0) params[kv.slice(0, eq)] = kv.slice(eq + 1);
+        }
+        if (params.inline === '0') return;
+        const b = term.buffer.active;
+        const row = b.baseY + b.cursorY;
+        const col = b.cursorX;
+        // 同一锚点重绘（如主屏模式重写图片行）时先移除旧图
+        for (const im of [...gfxImages]) if (im.row === row && im.col === col) removeGfx(im);
+        const img = new Image();
+        img.alt = '';
+        img.draggable = false;
+        img.style.position = 'absolute';
+        img.style.display = 'block';
+        img.style.pointerEvents = 'none';
+        img.onload = () => layoutGfx();
+        img.src = `data:${imageMime(b64)};base64,${b64}`;
+        const item: GfxImage = { el: img, row, col, w: parseGfxDim(params.width), h: parseGfxDim(params.height), rows: 1 };
+        gfxImages.add(item);
+        gfxLayer.appendChild(img);
+        layoutGfx();
+      };
+      const disposeOscImg = term.parser.registerOscHandler(1337, (data) => {
+        if (data.startsWith('File=')) drawItermImage(data);
+        return true;
+      });
+      const disposeEraseDisplay = term.parser.registerCsiHandler({ final: 'J' }, (params) => {
+        const mode = typeof params[0] === 'number' ? params[0] : 0;
+        if (mode === 2 || mode === 3) clearGfx();
+        return false;
+      });
+      const disposeEraseLine = term.parser.registerCsiHandler({ final: 'K' }, (params) => {
+        const mode = typeof params[0] === 'number' ? params[0] : 0;
+        if (mode === 2 && term) {
+          const b = term.buffer.active;
+          clearGfxRow(b.baseY + b.cursorY);
+        }
+        return false;
+      });
+      const isAltMode = (params: (number | number[])[]) =>
+        params.some((p) => p === 1049 || p === 1047 || p === 47);
+      const disposeAltOn = term.parser.registerCsiHandler({ prefix: '?', final: 'h' }, (params) => {
+        if (isAltMode(params)) clearGfx();
+        return false;
+      });
+      const disposeAltOff = term.parser.registerCsiHandler({ prefix: '?', final: 'l' }, (params) => {
+        if (isAltMode(params)) clearGfx();
+        return false;
+      });
+      const gfxRo = new ResizeObserver(() => layoutGfx());
+      gfxRo.observe(xtermScreen);
+      const disposeScroll = term.onScroll(() => layoutGfx());
+      const disposeResize = term.onResize(() => requestAnimationFrame(layoutGfx));
+      unlistenAll.push(() => {
+        disposeOscImg.dispose(); disposeEraseDisplay.dispose();
+        disposeEraseLine.dispose(); disposeAltOn.dispose(); disposeAltOff.dispose();
+        disposeScroll.dispose(); disposeResize.dispose();
+        gfxRo.disconnect();
+        scanProtoOutput = undefined;
+        clearGfx();
+        gfxLayer.remove();
+      });
+    }
+
     // Ctrl+Enter / Shift+Enter 在终端协议里和 Enter 是同一字节（\r），TUI 分不出来，
     // 所以按偏好改写成：csiu=Kitty CSI-u；newline=ESC+CR（等价 Alt+Enter），
     // 但若应用已启用 xterm modifyOtherKeys，则改发 Shift+Enter 序列（pi 等 TUI 只把
@@ -605,7 +757,10 @@
     // 拦截会导致 xterm 隐藏输入框不清空、后续输入整串重复。双份粘贴已由 keydown preventDefault 解决。
 
     unlistenAll.push(await listen<{ id: string; data: string }>('pty-output', (ev) => {
-      if (ev.payload.id === sessionId) term?.write(b64ToBytes(ev.payload.data));
+      if (ev.payload.id !== sessionId) return;
+      const bytes = b64ToBytes(ev.payload.data);
+      scanProtoOutput?.(bytes);
+      term?.write(bytes);
     }));
     unlistenAll.push(await listen<{ id: string; reason: string; normal_exit: boolean }>('pty-closed', (ev) => {
       if (ev.payload.id !== sessionId) return;

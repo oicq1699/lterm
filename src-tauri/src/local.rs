@@ -34,6 +34,8 @@ fn shell_command(cwd: Option<String>) -> CommandBuilder {
     let mut cmd = CommandBuilder::new_default_prog();
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
+    // lterm 前端实现了 iTerm2 OSC 1337 内联图片渲染；告知 pi 等 TUI 走该协议
+    cmd.env("PI_IMAGE_PROTOCOL", "iterm2");
     cmd.cwd(cwd.unwrap_or_else(home_dir));
     cmd
 }
@@ -52,6 +54,8 @@ fn shell_command(cwd: Option<String>) -> CommandBuilder {
     let mut cmd = CommandBuilder::new(&program);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
+    // lterm 前端实现了 iTerm2 OSC 1337 内联图片渲染；告知 pi 等 TUI 走该协议
+    cmd.env("PI_IMAGE_PROTOCOL", "iterm2");
     cmd.cwd(cwd.unwrap_or_else(home_dir));
     cmd
 }
