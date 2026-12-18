@@ -14,8 +14,10 @@
     openSeq: number;
     onClose: () => void;
     onOpenFile?: (path: string) => void;
+    /** 独立窗口模式：铺满整个窗口，无遮罩，不响应外部点击关闭 */
+    standalone?: boolean;
   };
-  let { sid, root, branch = '', filePath = null, open, openSeq, onClose, onOpenFile }: Props = $props();
+  let { sid, root, branch = '', filePath = null, open, openSeq, onClose, onOpenFile, standalone = false }: Props = $props();
 
   // 部分 WebView 在列表项获得焦点或原生 tooltip 刚消失时会丢掉随后的 click；
   // 关闭同时挂 pointerdown，不把能否关窗押在 click 是否送达上。
@@ -528,7 +530,7 @@
   function resetForOpen() {
     scope = filePath ? 'file' : 'repo';
     // 工作目录日志默认最大化；单文件历史保持普通窗口
-    maximized = !filePath;
+    maximized = !standalone && !filePath;
     follow = true;
     commits = [];
     exhausted = false;
@@ -551,12 +553,18 @@
 </script>
 
 <svelte:window onkeydown={(e) => {
-  if (open && e.key === 'Escape') { e.preventDefault(); onClose(); }
+  if (!open || e.key !== 'Escape') return;
+  e.preventDefault();
+  if (diff || diffLoading || diffError) { closeDiff(); return; }
+  if (!standalone) onClose();
 }} />
 
-<button class="gmask" class:hidden={!open} inert={!open} aria-hidden={!open}
-        aria-label="关闭 Git 记录" onpointerdown={closeOnPointer} onclick={onClose}></button>
-<div class="gdlg" class:hidden={!open} class:maximized={maximized} inert={!open} role="dialog" aria-modal="true" aria-label="Git 记录">
+{#if !standalone}
+  <button class="gmask" class:hidden={!open} inert={!open} aria-hidden={!open}
+          aria-label="关闭 Git 记录" onpointerdown={closeOnPointer} onclick={onClose}></button>
+{/if}
+<div class="gdlg" class:hidden={!open} class:maximized={maximized} class:standalone
+     inert={!open} role="dialog" aria-modal={!standalone} aria-label="Git 记录">
   <header class="ghead">
     <div class="gtitle">
       <span class="gname">Git 记录</span>
@@ -564,10 +572,12 @@
     </div>
     {#if branch}<span class="gbranch" title="当前分支">⎇ {branch}</span>{/if}
     <span class="gspacer"></span>
-    <button class="gmax" type="button" onpointerdown={(e) => e.preventDefault()}
-            onclick={() => (maximized = !maximized)}
-            aria-label={maximized ? '还原窗口' : '最大化'}
-            title={maximized ? '还原窗口' : '最大化'}>{maximized ? '⤡' : '⤢'}</button>
+    {#if !standalone}
+      <button class="gmax" type="button" onpointerdown={(e) => e.preventDefault()}
+              onclick={() => (maximized = !maximized)}
+              aria-label={maximized ? '还原窗口' : '最大化'}
+              title={maximized ? '还原窗口' : '最大化'}>{maximized ? '⤡' : '⤢'}</button>
+    {/if}
     <button class="gx" type="button" onpointerdown={closeOnPointer} onclick={onClose} aria-label="关闭">✕</button>
   </header>
 
@@ -596,7 +606,6 @@
     {/if}
     <span class="gspacer"></span>
     <button class="greload" onclick={reload} title="重新读取">⟳</button>
-    <button class="gx2" type="button" onpointerdown={closeOnPointer} onclick={onClose} aria-label="关闭 Git 记录">关闭</button>
   </div>
 
   <div class="gbody">
@@ -691,7 +700,7 @@
                 <button type="button" disabled={diffNav.nextDisabled} onclick={() => requestNav('next')} title="下一个差异">下一处</button>
               </div>
             {/if}
-            {#if scope === 'repo'}
+            {#if scope === 'repo' || showCommitFiles}
               <button class="dback" onclick={closeDiff}>返回提交详情</button>
             {/if}
           </div>
@@ -753,6 +762,7 @@
     display: flex; flex-direction: column; background: #1d1d1d; border: 1px solid #3a3a3a; border-radius: 8px;
     box-shadow: 0 12px 36px rgba(0, 0, 0, .6); overflow: hidden; }
   .gdlg.maximized { left: 0; top: 0; width: 100vw; height: 100vh; max-width: none; transform: none; border-radius: 0; border: none; }
+  .gdlg.standalone { left: 0; top: 0; width: 100vw; height: 100vh; max-width: none; transform: none; border-radius: 0; border: none; box-shadow: none; }
   .ghead { position: relative; z-index: 2; display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid #2a2a2a; flex-shrink: 0; }
   .gtitle { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
   .gname { color: #eee; font-weight: 600; }
@@ -774,8 +784,6 @@
   .grefsel:disabled { opacity: .55; }
   .gfollow { display: flex; align-items: center; gap: 5px; color: #999; font-size: 12px; cursor: pointer; flex-shrink: 0; }
   .greload { margin-left: auto; }
-  .gx2 { background: #232323; border: 1px solid #3a3a3a; color: #bbb; border-radius: 5px; padding: 3px 10px; font-size: 12px; cursor: pointer; flex-shrink: 0; }
-  .gx2:hover { border-color: #8ab4f8; color: #8ab4f8; }
   .gbody { flex: 1; min-height: 0; display: flex; overflow: hidden; }
   .glist { flex-shrink: 0; min-width: 240px; max-width: calc(100% - 280px); border-right: 1px solid #2a2a2a; overflow-y: auto; padding: 0 4px 8px; }
   .gsplit { width: 5px; flex-shrink: 0; cursor: col-resize; background: #262626; }

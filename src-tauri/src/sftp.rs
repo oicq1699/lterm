@@ -2386,6 +2386,53 @@ pub async fn open_files_window(
     Ok(())
 }
 
+/// 打开/聚焦独立的 Git 记录/日志窗口。窗口已打开时只聚焦并推送新的打开参数。
+#[tauri::command]
+pub async fn open_git_window(
+    app: AppHandle,
+    sid: String,
+    root: String,
+    branch: String,
+    file_path: Option<String>,
+    title: String,
+) -> Result<(), String> {
+    let label = format!("git-{sid}");
+    let payload = serde_json::json!({
+        "sid": sid,
+        "root": root,
+        "branch": branch,
+        "filePath": file_path,
+    });
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = app.emit_to(label.as_str(), "git-open", payload);
+        return Ok(());
+    }
+    let script = format!("window.__LTERM_GIT__ = {payload};");
+    tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("git".into()))
+        .title(title)
+        .inner_size(1200.0, 800.0)
+        .min_inner_size(720.0, 480.0)
+        .initialization_script(script)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 从独立 Git 窗口请求远程文件浏览器打开/定位工作区文件。
+#[tauri::command]
+pub fn files_open_path(app: AppHandle, sid: String, path: String) -> Result<(), String> {
+    let label = format!("files-{sid}");
+    let win = app.get_webview_window(&label).ok_or_else(|| "远程文件浏览窗口未打开".to_string())?;
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+    app.emit_to(label.as_str(), "files-open-path", serde_json::json!({ "path": path }))
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Clone, Serialize)]
 pub struct LocalEntry {
     pub name: String,

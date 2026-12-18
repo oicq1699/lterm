@@ -5,12 +5,14 @@
   "windows": [
     "main",
     "sftp-*",
-    "files-*"
+    "files-*",
+    "git-*"
   ],
   "permissions": [
     "clipboard-manager:allow-read-text",
     "clipboard-manager:allow-write-text",
     "core:default",
+    "core:window:allow-close",
     "opener:default",
     "updater:default",
     "process:default"

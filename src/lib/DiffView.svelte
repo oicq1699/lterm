@@ -379,7 +379,7 @@
 
 {#if parsed.rows.length === 0}
   <div class="diffwrap">
-    <div class="diff emptywrap"><div class="empty">没有差异（两个版本内容相同）</div></div>
+    <div class="diff emptywrap"><div class="emptymsg">没有差异（两个版本内容相同）</div></div>
   </div>
 {:else}
   <div class="diffwrap">
@@ -471,7 +471,7 @@
   .side.empty .tx { color: transparent; }
   .hunkrow { padding: 2px 10px; background: #1c2a3d; color: #8ab4f8; }
   .meta { padding: 2px 10px; color: #7f7f7f; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .empty { padding: 24px; color: #888; text-align: center; }
+  .emptymsg { padding: 24px; color: #888; text-align: center; }
   .cut { padding: 8px 14px; color: #e6a23c; font-size: 12px; }
 
   :global(.tok-kw) { color: #c678dd; }

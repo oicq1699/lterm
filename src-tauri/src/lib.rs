@@ -185,6 +185,8 @@ pub fn run() {
             sftp::sftp_open,
             sftp::open_sftp_window,
             sftp::open_files_window,
+            sftp::open_git_window,
+            sftp::files_open_path,
             sftp::sftp_list,
             sftp::sftp_canonicalize,
             sftp::sftp_stat,

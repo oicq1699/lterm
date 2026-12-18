@@ -4,7 +4,6 @@
   import { listen } from '@tauri-apps/api/event';
   import { SvelteSet } from 'svelte/reactivity';
   import FilePreview from './FilePreview.svelte';
-  import GitPanel from './GitPanel.svelte';
   import LocalPicker from './LocalPicker.svelte';
 
   type Props = { sid: string; profileId?: string };
@@ -98,12 +97,6 @@
   let gitInfo = $state<GitInfo | null>(null);
   let workdirErr = $state('');
   let workdirChecking = $state(false);
-  let gitOpen = $state(false);
-  let gitFile = $state<string | null>(null);
-  let gitMounted = $state(false);
-  let gitRoot = $state('');
-  let gitBranch = $state('');
-  let gitOpenSeq = $state(0);
 
   // ---- 树多选 / 右键菜单 / 站内复制粘贴 / 上传下载 ----
   const selectedPaths = new SvelteSet<string>();
@@ -681,9 +674,15 @@
   onMount(() => {
     let un: (() => void) | undefined;
     let unSettings: (() => void) | undefined;
+    let unOpen: (() => void) | undefined;
     void invoke<FileFontPrefs>('get_settings').then(applyFilePrefs).catch(() => {});
     listen<FileFontPrefs>('settings-changed', (ev) => applyFilePrefs(ev.payload))
       .then((fn) => { unSettings = fn; }).catch(() => {});
+    listen<{ path: string }>('files-open-path', (ev) => {
+      const p = ev.payload.path;
+      if (!p) return;
+      openFile(p, p.split('/').pop() || p);
+    }).then((fn) => { unOpen = fn; }).catch(() => {});
     listen<{ id: string; ok: boolean; error: string }>('sftp-done', (ev) => {
       const id = ev.payload.id;
       if (!id.startsWith(XFER_PREFIX)) return;
@@ -696,7 +695,7 @@
       if (ev.payload.ok) showToast('传输完成', 1800);
       else showToast(`传输失败：${ev.payload.error}`, 6000);
     }).then((fn) => { un = fn; }).catch(() => {});
-    return () => { un?.(); unSettings?.(); };
+    return () => { un?.(); unSettings?.(); unOpen?.(); };
   });
 
   const ctxItems = $derived.by(() => (ctx ? selectedItems() : []));
@@ -830,12 +829,13 @@
 
   function openGit(file: string | null = null) {
     if (!gitInfo?.is_repo) return;
-    gitRoot = gitInfo.root;
-    gitBranch = gitInfo.branch;
-    gitMounted = true;
-    gitOpenSeq++;
-    gitFile = file;
-    gitOpen = true;
+    const base = gitInfo.root.split('/').filter(Boolean).pop() || gitInfo.root;
+    const title = file
+      ? `Git 记录 · ${file.split('/').pop() || file} · ${base}`
+      : `Git 日志 · ${base}`;
+    void invoke('open_git_window', {
+      sid, root: gitInfo.root, branch: gitInfo.branch, filePath: file, title,
+    }).catch((e) => showToast(`打开 Git 窗口失败：${e}`, 5000));
   }
 
   async function loadSavedWorkdir() {
@@ -901,8 +901,9 @@
   }
 
   async function jumpToPath() {
-    const p = jumpPath.trim();
-    if (!p || jumping) return;
+    const raw = jumpPath.trim();
+    if (!raw || jumping) return;
+    const p = raw.startsWith('/') || !workdir ? raw : joinRemote(workdir, raw);
     jumping = true;
     jumpError = '';
     try {
@@ -1087,8 +1088,8 @@
       <button title="刷新目录" onclick={() => void refresh()}>⟳</button>
     </div>
     <div class="jumpbar">
-      <input class="jumpin" bind:value={jumpPath} placeholder="完整路径，回车定位/打开"
-             aria-label="按完整路径定位或打开"
+      <input class="jumpin" bind:value={jumpPath} placeholder="完整路径，或工作目录相对路径，回车定位/打开"
+             aria-label="按路径定位或打开（相对路径以工作目录为基准）"
              onkeydown={(e) => { if (e.key === 'Enter') void jumpToPath(); }} />
       <button class="jumpbtn" disabled={jumping} onclick={() => void jumpToPath()} title="定位或打开">{jumping ? '…' : '→'}</button>
     </div>
@@ -1325,13 +1326,6 @@
         {/if}
       </div>
     </div>
-  {/if}
-
-  {#if gitMounted}
-    <GitPanel sid={sid} root={gitRoot} branch={gitBranch} filePath={gitFile}
-              open={gitOpen} openSeq={gitOpenSeq}
-              onClose={() => (gitOpen = false)}
-              onOpenFile={(p) => { gitOpen = false; openFile(p, p.split('/').pop() || p); }} />
   {/if}
 
   {#if ctx}
