@@ -114,6 +114,9 @@ pub enum SessionCmd {
     ForwardAdd { local: u16, host: String, port: u16, reply: oneshot::Sender<Result<(), String>> },
     ForwardDel { local: u16, reply: oneshot::Sender<Result<(), String>> },
     ForwardList { reply: oneshot::Sender<Vec<ForwardInfo>> },
+    ProxyAdd { local: u16, reply: oneshot::Sender<Result<(), String>> },
+    ProxyDel { local: u16, reply: oneshot::Sender<Result<(), String>> },
+    ProxyList { reply: oneshot::Sender<Vec<ProxyInfo>> },
 }
 
 #[derive(Clone, Serialize)]
@@ -121,6 +124,11 @@ pub struct ForwardInfo {
     pub local: u16,
     pub host: String,
     pub port: u16,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ProxyInfo {
+    pub local: u16,
 }
 
 #[derive(Default)]
@@ -232,6 +240,7 @@ pub async fn connect(
         // 所以 EOF 不能提前跳出，否则后面的 ExitStatus 读不到，exit 就不会自动关标签。掉线等异常仍保留标签。
         let mut normal_exit = false;
         let mut forwards: HashMap<u16, (watch::Sender<bool>, ForwardInfo)> = HashMap::new();
+        let mut proxies: HashMap<u16, (watch::Sender<bool>, ProxyInfo)> = HashMap::new();
         loop {
             tokio::select! {
                 biased;
@@ -304,6 +313,55 @@ pub async fn connect(
                     Some(SessionCmd::ForwardList { reply }) => {
                         let _ = reply.send(forwards.values().map(|(_, i)| i.clone()).collect());
                     }
+                    Some(SessionCmd::ProxyAdd { local, reply }) => {
+                        if proxies.contains_key(&local) {
+                            let _ = reply.send(Err(format!("端口 {local} 上已有代理")));
+                        } else {
+                            match tokio::net::TcpListener::bind(("127.0.0.1", local)).await {
+                                Err(e) => { let _ = reply.send(Err(format!("监听 127.0.0.1:{local} 失败: {e}"))); }
+                                Ok(v4) => {
+                                    let v6 = tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, local)).await.ok();
+                                    let (stop_tx, stop_rx) = watch::channel(false);
+                                    let _ = reply.send(Ok(()));
+                                    let mut listeners = vec![v4];
+                                    if let Some(v6) = v6 {
+                                        listeners.push(v6);
+                                    }
+                                    for listener in listeners {
+                                        let mut stop_rx = stop_rx.clone();
+                                        let h = handle.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            loop {
+                                                tokio::select! {
+                                                    changed = stop_rx.changed() => {
+                                                        let _ = changed;
+                                                        break;
+                                                    }
+                                                    inc = listener.accept() => {
+                                                        let Ok((tcp, _peer)) = inc else { continue };
+                                                        let h = h.clone();
+                                                        tokio::spawn(async move {
+                                                            crate::proxy::serve(tcp, h).await;
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                    proxies.insert(local, (stop_tx, ProxyInfo { local }));
+                                }
+                            }
+                        }
+                    }
+                    Some(SessionCmd::ProxyDel { local, reply }) => {
+                        match proxies.remove(&local) {
+                            Some((stop, _)) => { let _ = stop.send(true); let _ = reply.send(Ok(())); }
+                            None => { let _ = reply.send(Err("代理不存在".to_string())); }
+                        }
+                    }
+                    Some(SessionCmd::ProxyList { reply }) => {
+                        let _ = reply.send(proxies.values().map(|(_, i)| i.clone()).collect());
+                    }
                     Some(SessionCmd::Close) | None => { reason = "会话已关闭".into(); break; }
                 },
                 _ = ticker.tick(), if !buf.is_empty() => {
@@ -333,6 +391,9 @@ pub async fn connect(
             let _ = app.emit("pty-output", &payload);
         }
         for (_, (stop, _)) in forwards.drain() {
+            let _ = stop.send(true);
+        }
+        for (_, (stop, _)) in proxies.drain() {
             let _ = stop.send(true);
         }
         let _ = handle
@@ -424,5 +485,32 @@ pub async fn forward_list(registry: State<'_, Mutex<Registry>>, id: String) -> R
     let tx = forward_tx(&registry, &id)?;
     let (r, rx) = oneshot::channel();
     tx.send(SessionCmd::ForwardList { reply: r }).map_err(|_| "会话已关闭".to_string())?;
+    rx.await.map_err(|_| "会话已结束".to_string())
+}
+
+#[tauri::command]
+pub async fn proxy_add(registry: State<'_, Mutex<Registry>>, id: String, local: u16) -> Result<(), String> {
+    if local == 0 {
+        return Err("本地端口不能为空".to_string());
+    }
+    let tx = forward_tx(&registry, &id)?;
+    let (r, rx) = oneshot::channel();
+    tx.send(SessionCmd::ProxyAdd { local, reply: r }).map_err(|_| "会话已关闭".to_string())?;
+    rx.await.map_err(|_| "会话已结束".to_string())?
+}
+
+#[tauri::command]
+pub async fn proxy_del(registry: State<'_, Mutex<Registry>>, id: String, local: u16) -> Result<(), String> {
+    let tx = forward_tx(&registry, &id)?;
+    let (r, rx) = oneshot::channel();
+    tx.send(SessionCmd::ProxyDel { local, reply: r }).map_err(|_| "会话已关闭".to_string())?;
+    rx.await.map_err(|_| "会话已结束".to_string())?
+}
+
+#[tauri::command]
+pub async fn proxy_list(registry: State<'_, Mutex<Registry>>, id: String) -> Result<Vec<ProxyInfo>, String> {
+    let tx = forward_tx(&registry, &id)?;
+    let (r, rx) = oneshot::channel();
+    tx.send(SessionCmd::ProxyList { reply: r }).map_err(|_| "会话已关闭".to_string())?;
     rx.await.map_err(|_| "会话已结束".to_string())
 }

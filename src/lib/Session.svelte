@@ -188,9 +188,15 @@
   // 按 profileId 记住的成功转发历史，形状与活动转发一致（Rust 侧 FwdRecord）
   let fwdHist = $state<Fwd[]>([]);
   let fwdLocal = $state('');
-  let fwdHost = $state('');
+  // 目标主机绝大多数时候就是远端本机，默认填好省得每次输入
+  let fwdHost = $state('127.0.0.1');
   let fwdRemote = $state('');
   let fwdError = $state('');
+  let fwdTab = $state<'local' | 'proxy'>('local');
+  type Proxy = { local: number };
+  let proxies = $state<Proxy[]>([]);
+  let proxyLocal = $state('');
+  let proxyError = $state('');
 
   async function refreshForwards() {
     try { forwards = await invoke<Fwd[]>('forward_list', { id: sessionId }); } catch { forwards = []; }
@@ -205,7 +211,7 @@
     try {
       await invoke('forward_add', { id: sessionId, local, host, port });
       await invoke('note_fwd', { profileId, local, host, port }).catch(() => {});
-      fwdLocal = ''; fwdHost = ''; fwdRemote = '';
+      fwdLocal = ''; fwdHost = '127.0.0.1'; fwdRemote = '';
       await refreshForwards();
       await loadFwdHist();
     } catch (e) { fwdError = String(e); }
@@ -232,7 +238,25 @@
       await loadFwdHist();
     } catch (e) { fwdError = String(e); }
   }
-  $effect(() => { if (showFwd) { void refreshForwards(); void loadFwdHist(); } });
+  async function refreshProxies() {
+    try { proxies = await invoke<Proxy[]>('proxy_list', { id: sessionId }); } catch { proxies = []; }
+  }
+  async function addProxy() {
+    proxyError = '';
+    const local = Number(proxyLocal);
+    if (!local) { proxyError = '请填写本地端口'; return; }
+    try {
+      await invoke('proxy_add', { id: sessionId, local });
+      proxyLocal = '';
+      await refreshProxies();
+    } catch (e) { proxyError = String(e); }
+  }
+  async function delProxy(local: number) {
+    proxyError = '';
+    try { await invoke('proxy_del', { id: sessionId, local }); } catch (e) { proxyError = String(e); }
+    await refreshProxies();
+  }
+  $effect(() => { if (showFwd) { void refreshForwards(); void loadFwdHist(); void refreshProxies(); } });
 
   // 配色/增亮改动即时作用到已开着的终端。
   // 不要在这里再手动 clearTextureAtlas()：xterm 的 WebGL 渲染器自己监听 option/theme 变化并重建图集，
@@ -872,40 +896,69 @@
         <span>端口转发（本会话）</span>
         <button onmousedown={noFocus} onclick={() => showFwd = false} aria-label="关闭转发面板">✕</button>
       </div>
-      <div class="fwd-form">
-        <div class="frow"><label for="fl-{sessionId}">本地端口</label><input id="fl-{sessionId}" type="number" placeholder="如 8080" bind:value={fwdLocal} /></div>
-        <div class="frow"><label for="fh-{sessionId}">目标主机</label><input id="fh-{sessionId}" placeholder="远端可达地址，如 127.0.0.1" bind:value={fwdHost} /></div>
-        <div class="frow"><label for="fp-{sessionId}">目标端口</label><input id="fp-{sessionId}" type="number" placeholder="如 3306" bind:value={fwdRemote} /></div>
-        <button class="fadd" onclick={addForward}>添加转发</button>
+      <div class="fwd-tabs" role="tablist">
+        <button role="tab" aria-selected={fwdTab === 'local'} class:on={fwdTab === 'local'} onclick={() => fwdTab = 'local'}>本地转发</button>
+        <button role="tab" aria-selected={fwdTab === 'proxy'} class:on={fwdTab === 'proxy'} onclick={() => fwdTab = 'proxy'}>动态代理</button>
       </div>
-      {#if fwdError}<div class="fwd-err">{fwdError} <button onclick={() => fwdError = ''} aria-label="关闭提示">✕</button></div>{/if}
-      <ul class="fwd-list">
-        {#each forwards as f (f.local)}
-          <li>
-            <div class="fwd-info">
-              <div class="fwd-main">127.0.0.1:{f.local} → {f.host}:{f.port}</div>
-              <div class="fwd-sub">经当前 SSH 会话转发</div>
+      {#if fwdTab === 'local'}
+        <div class="fwd-form">
+          <div class="frow"><label for="fl-{sessionId}">本地端口</label><input id="fl-{sessionId}" type="number" placeholder="如 8080" bind:value={fwdLocal} /></div>
+          <div class="frow"><label for="fh-{sessionId}">目标主机</label><input id="fh-{sessionId}" placeholder="默认 127.0.0.1" bind:value={fwdHost} /></div>
+          <div class="frow"><label for="fp-{sessionId}">目标端口</label><input id="fp-{sessionId}" type="number" placeholder="如 3306" bind:value={fwdRemote} /></div>
+          <button class="fadd" onclick={addForward}>添加转发</button>
+        </div>
+        {#if fwdError}<div class="fwd-err">{fwdError} <button onclick={() => fwdError = ''} aria-label="关闭提示">✕</button></div>{/if}
+        <ul class="fwd-list">
+          {#each forwards as f (f.local)}
+            <li>
+              <div class="fwd-info">
+                <div class="fwd-main">127.0.0.1:{f.local} → {f.host}:{f.port}</div>
+                <div class="fwd-sub">经当前 SSH 会话转发</div>
+              </div>
+              <button onclick={() => delForward(f.local)}>停止</button>
+            </li>
+          {:else}
+            <li class="fwd-empty">暂无转发。把本机端口映射到远端可达的地址，等效 ssh -L；关闭标签自动停止。</li>
+          {/each}
+        </ul>
+        <div class="fwdhist">
+          <div class="fwh">历史记录（双击重新转发）</div>
+          {#if !fwdHist.length}<div class="fwnone">暂无历史</div>{/if}
+          {#each fwdHist as h (h.local + ':' + h.host + ':' + h.port)}
+            <div class="fwr" role="button" tabindex="0"
+                 ondblclick={() => void retune(h)}
+                 onkeydown={(e) => { if (e.key === 'Enter') void retune(h); }}
+                 title="双击按此配置重新转发">
+              <span class="fwl">{h.local} → {h.host}:{h.port}</span>
+              <button onmousedown={noFocus} onclick={() => void retune(h)} title="重新转发" aria-label="重新转发">↺</button>
+              <button onmousedown={noFocus} onclick={() => void dropHist(h)} title="从历史移除" aria-label="从历史移除">×</button>
             </div>
-            <button onclick={() => delForward(f.local)}>停止</button>
-          </li>
-        {:else}
-          <li class="fwd-empty">暂无转发。把本机端口映射到远端可达的地址，等效 ssh -L；关闭标签自动停止。</li>
-        {/each}
-      </ul>
-      <div class="fwdhist">
-        <div class="fwh">历史记录（双击重新转发）</div>
-        {#if !fwdHist.length}<div class="fwnone">暂无历史</div>{/if}
-        {#each fwdHist as h (h.local + ':' + h.host + ':' + h.port)}
-          <div class="fwr" role="button" tabindex="0"
-               ondblclick={() => void retune(h)}
-               onkeydown={(e) => { if (e.key === 'Enter') void retune(h); }}
-               title="双击按此配置重新转发">
-            <span class="fwl">{h.local} → {h.host}:{h.port}</span>
-            <button onmousedown={noFocus} onclick={() => void retune(h)} title="重新转发" aria-label="重新转发">↺</button>
-            <button onmousedown={noFocus} onclick={() => void dropHist(h)} title="从历史移除" aria-label="从历史移除">×</button>
-          </div>
-        {/each}
-      </div>
+          {/each}
+        </div>
+      {:else}
+        <div class="fwd-form">
+          <div class="frow"><label for="pl-{sessionId}">本地端口</label><input id="pl-{sessionId}" type="number" placeholder="如 1080" bind:value={proxyLocal} /></div>
+          <button class="fadd" onclick={addProxy}>开启代理</button>
+        </div>
+        {#if proxyError}<div class="fwd-err">{proxyError} <button onclick={() => proxyError = ''} aria-label="关闭提示">✕</button></div>{/if}
+        <ul class="fwd-list">
+          {#each proxies as p (p.local)}
+            <li>
+              <div class="fwd-info">
+                <div class="fwd-main">127.0.0.1:{p.local} · SOCKS5 / HTTP</div>
+                <div class="fwd-sub">所有请求经当前 SSH 会话发出</div>
+              </div>
+              <button onclick={() => delProxy(p.local)}>停止</button>
+            </li>
+          {:else}
+            <li class="fwd-empty">本机监听一个端口作代理，连上来的请求都从远端主机发出，等效 ssh -D；支持 SOCKS5 与 HTTP 代理，关闭标签自动停止。</li>
+          {/each}
+        </ul>
+        <div class="fwdhist">
+          <div class="fwh">用法示例</div>
+          <div class="fwnone">浏览器代理设为 SOCKS5 127.0.0.1:端口；<br />命令行：curl -x socks5h://127.0.0.1:端口 https://目标地址</div>
+        </div>
+      {/if}
     </div>
   {/if}
   {#if !isLocal}
@@ -964,6 +1017,10 @@
   /* 图标改竖排、与终端并排占独立一列（定宽 30px），不再悬在文字上方 */
   .tools-rail { flex-shrink: 0; width: 30px; display: flex; flex-direction: column; gap: 4px; padding: 6px 0 0; }
   .fwd-side { position: absolute; top: 0; bottom: 0; width: 360px; border-left: 1px solid #333; display: flex; flex-direction: column; background: #161616; z-index: 22; box-shadow: -8px 0 20px rgba(0, 0, 0, 0.4); }
+  .fwd-tabs { display: flex; gap: 4px; padding: 4px 8px; border-bottom: 1px solid #2a2a2a; background: #181818; }
+  .fwd-tabs button { flex: 1; padding: 4px 0; border-radius: 4px; border: 1px solid transparent; background: none; color: #999; cursor: pointer; font-size: 12px; }
+  .fwd-tabs button.on { color: #cfe1ff; background: #233a5c; border-color: #4c8bf5; }
+  .fwd-tabs button:hover { color: #ddd; }
   .fwd-form { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-bottom: 1px solid #2a2a2a; }
   .frow { display: flex; align-items: center; gap: 8px; }
   .frow label { width: 56px; color: #aaa; font-size: 12px; flex-shrink: 0; }

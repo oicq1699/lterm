@@ -7,6 +7,7 @@ pub mod hostkeys;
 pub mod jump;
 pub mod keyfile;
 pub mod local;
+pub mod proxy;
 pub mod rdp;
 pub mod secrets;
 pub mod session;
@@ -182,6 +183,9 @@ pub fn run() {
             session::forward_add,
             session::forward_del,
             session::forward_list,
+            session::proxy_add,
+            session::proxy_del,
+            session::proxy_list,
             sftp::sftp_open,
             sftp::open_sftp_window,
             sftp::open_files_window,
