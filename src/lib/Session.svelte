@@ -8,6 +8,7 @@
   import { Unicode11Addon } from '@xterm/addon-unicode11';
   import { WebglAddon } from '@xterm/addon-webgl';
   import { readText } from '@tauri-apps/plugin-clipboard-manager';
+  import { openUrl } from '@tauri-apps/plugin-opener';
   import '@xterm/xterm/css/xterm.css';
   import { termTheme } from './termPalette';
   import Icon from './Icon.svelte';
@@ -215,6 +216,11 @@
       await refreshForwards();
       await loadFwdHist();
     } catch (e) { fwdError = String(e); }
+  }
+  async function openForwardInBrowser(local: number) {
+    fwdError = '';
+    try { await openUrl(`http://127.0.0.1:${local}/`); }
+    catch (e) { fwdError = String(e); }
   }
   async function delForward(local: number) {
     fwdError = '';
@@ -915,6 +921,8 @@
                 <div class="fwd-main">127.0.0.1:{f.local} → {f.host}:{f.port}</div>
                 <div class="fwd-sub">经当前 SSH 会话转发</div>
               </div>
+              <button onmousedown={noFocus} onclick={() => void openForwardInBrowser(f.local)}
+                      title={`用默认浏览器打开 http://127.0.0.1:${f.local}/`} aria-label="用默认浏览器打开">🌐</button>
               <button onclick={() => delForward(f.local)}>停止</button>
             </li>
           {:else}
