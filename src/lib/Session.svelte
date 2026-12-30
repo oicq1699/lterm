@@ -977,9 +977,10 @@
             disabled={sftpOpening}
             title={prefSftpWindow === 'window' ? 'SFTP 独立窗口'
               : sftpActiveTransfers > 0 ? `${sftpActiveTransfers} 个传输进行中` : '文件传输面板'}>📁</button>
+    <button class="ptool" class:open={showFwd} onmousedown={noFocus} onclick={() => showFwd = !showFwd} title="端口转发面板">⇄</button>
+    <div class="rail-gap" aria-hidden="true"></div>
     <button class="ptool" onmousedown={noFocus} onclick={() => void openFilesWindow()}
             disabled={filesOpening} title="远程文件浏览器（独立窗口）" aria-label="远程文件浏览器"><Icon name="files" size={16} /></button>
-    <button class="ptool" class:open={showFwd} onmousedown={noFocus} onclick={() => showFwd = !showFwd} title="端口转发面板">⇄</button>
   </div>
   {/if}
   {#if ctx}
@@ -1024,6 +1025,8 @@
   .ptool:hover { border-color: #8ab4f8; }
   /* 图标改竖排、与终端并排占独立一列（定宽 30px），不再悬在文字上方 */
   .tools-rail { flex-shrink: 0; width: 30px; display: flex; flex-direction: column; gap: 4px; padding: 6px 0 0; }
+  /* 端口转发与远程文件浏览器之间空出两个按钮位，避免误点 */
+  .rail-gap { height: 46px; flex-shrink: 0; }
   .fwd-side { position: absolute; top: 0; bottom: 0; width: 360px; border-left: 1px solid #333; display: flex; flex-direction: column; background: #161616; z-index: 22; box-shadow: -8px 0 20px rgba(0, 0, 0, 0.4); }
   .fwd-tabs { display: flex; gap: 4px; padding: 4px 8px; border-bottom: 1px solid #2a2a2a; background: #181818; }
   .fwd-tabs button { flex: 1; padding: 4px 0; border-radius: 4px; border: 1px solid transparent; background: none; color: #999; cursor: pointer; font-size: 12px; }
