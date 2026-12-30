@@ -359,7 +359,30 @@
       if (params[0] === 4) modifyOtherKeys = typeof params[1] === 'number' ? params[1] : 0;
       return false;
     });
-    unlistenAll.push(() => disposeOtherKeys.dispose());
+    // 跟踪 Kitty 键盘协议标志（CSI > flags u 压栈、CSI < n u 出栈、CSI = flags u 直接设置）。
+    // zellij 等中间层会向宿主终端请求它，收到后 Shift+Enter 必须发 CSI-u 而不是 legacy 字节，
+    // 否则 0.46.2 会把它重新编码成其他按键（表现为换行失效）。
+    let kittyFlags = 0;
+    const kittyStack: number[] = [];
+    const disposeKittyPush = term.parser.registerCsiHandler({ prefix: '>', final: 'u' }, (params) => {
+      const flags = typeof params[0] === 'number' ? params[0] : 0;
+      kittyStack.push(flags);
+      kittyFlags = flags;
+      return false;
+    });
+    const disposeKittyPop = term.parser.registerCsiHandler({ prefix: '<', final: 'u' }, (params) => {
+      const n = typeof params[0] === 'number' && params[0] > 0 ? params[0] : 1;
+      for (let i = 0; i < n; i++) kittyFlags = kittyStack.pop() ?? 0;
+      return false;
+    });
+    const disposeKittySet = term.parser.registerCsiHandler({ prefix: '=', final: 'u' }, (params) => {
+      kittyFlags = typeof params[0] === 'number' ? params[0] : 0;
+      return false;
+    });
+    unlistenAll.push(() => {
+      disposeOtherKeys.dispose();
+      disposeKittyPush.dispose(); disposeKittyPop.dispose(); disposeKittySet.dispose();
+    });
     // 捕获阶段先于 xterm 的处理；面板保留焦点时点终端（焦点没变化）也能收起
     termHost!.addEventListener('pointerdown', hideSftpPanel, true);
     termHost!.addEventListener('focusin', hideSftpPanel);
@@ -582,6 +605,9 @@
       if (!ctrlNewline && !shiftNewline) return null;
       if (prefCtrlEnter === 'csiu') return shiftNewline ? '\x1b[13;2u' : '\x1b[13;5u';
       if (modifyOtherKeys >= 2) return '\x1b[27;2;13~';
+      // 宿主启用了 Kitty 键盘协议（如 zellij 0.44+/0.46+）：发 Shift+Enter 的 CSI-u，
+      // 该序列在 zellij 里原样转发给内层 TUI；旧版 ESC+CR 会被 0.46.2 重编码成 Alt+Enter。
+      if (kittyFlags > 0) return '\x1b[13;2u';
       return '\x1b\r';
     };
     if (helperTa && imeTakeover) {
