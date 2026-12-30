@@ -1,6 +1,7 @@
 //! RDP：lterm 不自己实现协议，而是拉起系统的 RDP 客户端。
 //! - Windows → 内置 mstsc.exe（写一个临时 .rdp 预填主机和用户名）
-//! - Linux/Unix → xfreerdp3 或 xfreerdp（需自行安装 freerdp3-x11 / freerdp2-x11）
+//! - Linux → xfreerdp3 或 xfreerdp（需自行安装 freerdp3-x11 / freerdp2-x11）
+//! - macOS → Windows App / Microsoft Remote Desktop（需自行从 Mac App Store 安装）
 //!
 //! 密码只在进程内存里短暂存在：Linux 用 `/from-stdin` 经管道喂给子进程（不进 argv，
 //! `ps` 看不到，也不落盘）；Windows 交给 mstsc 自己的凭据弹窗——微软没有提供任何
@@ -16,8 +17,11 @@ use crate::store::{Protocol, RdpSec, ServerProfile, ServerStore};
 use std::sync::Mutex;
 use tauri::State;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const INSTALL_HINT: &str = "未检测到 xfreerdp3 / xfreerdp，请安装系统 RDP 客户端：sudo apt install freerdp3-x11（或 freerdp2-x11）";
+
+#[cfg(target_os = "macos")]
+const MAC_INSTALL_HINT: &str = "未检测到 Windows App / Microsoft Remote Desktop，请先从 Mac App Store 安装后再试";
 
 #[tauri::command]
 pub async fn open_rdp(
@@ -161,7 +165,7 @@ fn platform_launch(
     Ok("已由 mstsc 打开，请在其弹窗中输入密码".into())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn platform_launch(
     p: &ServerProfile,
     host: &str,
@@ -232,7 +236,79 @@ fn platform_launch(
     }
 }
 
-#[cfg(not(any(unix, target_os = "windows")))]
+#[cfg(target_os = "macos")]
+fn mac_rdp_client() -> Option<std::path::PathBuf> {
+    let mut candidates = vec![
+        std::path::PathBuf::from("/Applications/Windows App.app"),
+        std::path::PathBuf::from("/Applications/Microsoft Remote Desktop.app"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        let local = std::path::PathBuf::from(home).join("Applications");
+        candidates.push(local.join("Windows App.app"));
+        candidates.push(local.join("Microsoft Remote Desktop.app"));
+    }
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+#[cfg(target_os = "macos")]
+fn platform_launch(
+    p: &ServerProfile,
+    host: &str,
+    user: &str,
+    share: Option<&str>,
+    password: Option<String>,
+    tunnel: Option<crate::tunnel::Tunnel>,
+) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let _ = password; // 系统客户端自己弹凭据窗口，密码不写进 .rdp 也不进 argv
+    let app = mac_rdp_client().ok_or_else(|| MAC_INSTALL_HINT.to_string())?;
+    let text = rdp_file_text(p, host, user, share);
+    let path = std::env::temp_dir().join(format!("lterm-{}.rdp", safe_rdp_id(&p.id)));
+    std::fs::write(&path, text).map_err(|e| format!("写入 .rdp 临时文件失败: {e}"))?;
+    // -W 让 open 等客户端退出，隧道要一直撑到 RDP 会话结束
+    let mut child = Command::new("open")
+        .arg("-W")
+        .arg("-a")
+        .arg(&app)
+        .arg(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法启动系统 RDP 客户端: {e}"))?;
+    // 留一点时间看是否立刻失败（客户端未安装/拒绝 .rdp 时 stderr 里有原因）
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    match child.try_wait() {
+        Ok(Some(status)) => {
+            let mut log = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = e.read_to_string(&mut log);
+            }
+            let tail = log.trim();
+            Err(format!(
+                "{} 退出（{status}）：{}",
+                app.file_name().and_then(|n| n.to_str()).unwrap_or("系统 RDP 客户端"),
+                if tail.is_empty() { "无错误输出" } else { tail }
+            ))
+        }
+        _ => {
+            let via_tunnel = tunnel.is_some();
+            std::thread::spawn(move || {
+                let _tunnel = tunnel;
+                let _ = child.wait();
+            });
+            let name = app.file_name().and_then(|n| n.to_str()).unwrap_or("Windows App");
+            Ok(if via_tunnel {
+                format!("已由 {name} 打开（经跳板转发），请在其窗口中输入密码")
+            } else {
+                format!("已由 {name} 打开，请在其窗口中输入密码")
+            })
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn platform_launch(
     _p: &ServerProfile,
     _host: &str,
@@ -244,7 +320,7 @@ fn platform_launch(
     Err("当前平台没有可用的 RDP 客户端".into())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn safe_rdp_id(id: &str) -> String {
     id.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -292,7 +368,7 @@ fn address(p: &ServerProfile, host: &str) -> String {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn xfreerdp_args(p: &ServerProfile, host: &str, user: &str, share: Option<&str>, is3: bool) -> Vec<String> {
     let mut a = vec![
         format!("/v:{}", address(p, host)),
@@ -345,7 +421,7 @@ fn xfreerdp_args(p: &ServerProfile, host: &str, user: &str, share: Option<&str>,
     a
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn which(name: &str) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -432,7 +508,7 @@ mod tests {
         assert_eq!(address(&rdp("host", 3389), "host"), "host:3389");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn xfreerdp_args_never_carry_the_password() {
         let args = xfreerdp_args(&rdp("10.0.0.9", 3389), "10.0.0.9", "u", None, true);
@@ -445,7 +521,7 @@ mod tests {
     }
 
     /// 老服务端（2003/2008）要关掉协商和动态分辨率，否则连不上
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn legacy_servers_get_a_much_plainer_handshake() {
         let mut p = rdp("10.0.0.9", 3389);
@@ -457,7 +533,7 @@ mod tests {
         assert!(args.iter().any(|a| a == "/drive:lterm,/home/u/docs"));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn security_preset_maps_to_client_flags() {
         let mut p = rdp("h", 3389);
@@ -489,7 +565,7 @@ mod tests {
 
     /// 2008 R2 这类 SHA1 服务端要求 ClientHello 带 SHA1 签名算法，
     /// freerdp3 需要 /tls:seclevel:0；freerdp2 不认这个参数，不能传
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn weak_sec_maps_to_nla_plus_seclevel0() {
         let mut p = rdp("h", 3389);
@@ -506,7 +582,7 @@ mod tests {
     }
 
     /// 空用户名会让 :force 把密码行当成用户名，必须提前挡住
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn rdp_needs_a_username_on_linux() {
         let mut p = rdp("10.0.0.9", 3389);
@@ -515,7 +591,7 @@ mod tests {
     }
 
     /// 固定分辨率：xfreerdp 用 /size 且不再带动态分辨率；mstsc 写 desktopwidth/height
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn fixed_size_replaces_dynamic_resolution() {
         let mut p = rdp("h", 3389);
@@ -535,14 +611,14 @@ mod tests {
         assert!(text.contains("desktopwidth:i:1600\r\n") && text.contains("desktopheight:i:900\r\n"));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn which_finds_known_binaries() {        assert!(which("sh").is_some());
         assert!(which("definitely-not-a-binary-xyz").is_none());
     }
 
     /// 真拉起一次外部进程：失败要在 lterm 界面上看得见（外部窗口没有终端可吐错误）
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn fast_exit_is_reported_back_as_an_error() {
         let has_client = which("xfreerdp3").is_some() || which("xfreerdp").is_some();
@@ -559,7 +635,7 @@ mod tests {
 
     /// 进程活着（连上了）时不应阻塞等待，直接回报“已在外部窗口打开”
     /// 需要 DISPLAY 与 xfreerdp，否则自动跳过。
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn live_session_returns_immediately() {
         let has_client = which("xfreerdp3").is_some() || which("xfreerdp").is_some();

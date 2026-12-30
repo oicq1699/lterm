@@ -34,8 +34,17 @@ if (appimage) {
   addPlatform('linux-x86_64-appimage', appimage);
 }
 
+// macOS 通用 dmg：只用于更新提示与浏览器手动下载（应用内不做自动更新），
+// 两个架构键都指向同一个 universal 包，插件检查时能按当前架构找到入口。
+const dmg = findAsset(/\.dmg$/);
+if (dmg) {
+  addPlatform('darwin-aarch64', dmg);
+  addPlatform('darwin-x86_64', dmg);
+  addPlatform('darwin', dmg);
+}
+
 if (Object.keys(platforms).length === 0) {
-  console.error('没有找到 NSIS 或 AppImage 产物，无法生成 latest.json');
+  console.error('没有找到 NSIS、AppImage 或 DMG 产物，无法生成 latest.json');
   process.exit(1);
 }
 

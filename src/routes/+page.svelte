@@ -211,9 +211,10 @@
     return '';
   }
   // 安装形态由后端探测：便携版没有可替换的安装包，自动更新只能走手动下载
-  type InstallKind = 'portable' | 'nsis' | 'appimage' | 'msi' | 'other' | '';
+  type InstallKind = 'portable' | 'nsis' | 'appimage' | 'msi' | 'other' | 'macos' | '';
   const PORTABLE_UPDATE_HINT = '便携版请手动下载安装包，安装一次后可自动更新';
   const OTHER_UPDATE_HINT = 'deb 等系统包请手动下载新版本；自动更新仅支持 AppImage / Windows NSIS 安装版';
+  const MAC_UPDATE_HINT = 'macOS 版暂不支持自动更新，请点「前往下载」用默认浏览器打开下载页';
   let currentVersion = $state('');
   let update = $state<Release | null>(null);
   let updateDismissed = $state(false);
@@ -227,9 +228,15 @@
 
   function normInstallKind(k: string): InstallKind {
     switch (k) {
-      case 'portable': case 'nsis': case 'appimage': case 'msi': case 'other': return k;
+      case 'portable': case 'nsis': case 'appimage': case 'msi': case 'other': case 'macos': return k;
       default: return '';
     }
+  }
+
+  // macOS 只提示新版本并打开浏览器下载，不做应用内自动更新
+  function macUpdateMode(): boolean {
+    return installKind === 'macos'
+      || (typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent));
   }
 
   async function checkForUpdate(manual = false) {
@@ -284,6 +291,10 @@
   // 自动更新只负责下载安装；检测与说明仍以更新服务器的 latest.json 为准
   async function autoUpdate() {
     if (autoUpdating) return;
+    if (macUpdateMode()) {
+      autoMsg = MAC_UPDATE_HINT;
+      return;
+    }
     if (installKind === 'portable' || installKind === 'other') {
       autoMsg = installKind === 'other' ? OTHER_UPDATE_HINT : PORTABLE_UPDATE_HINT;
       return;
@@ -823,7 +834,7 @@
   }
 
   async function connectRdp(p: Profile) {
-    // Windows 上 mstsc 自己弹凭据框（微软没有提供命令行传密码的途径），这里不多问一次；
+    // Windows mstsc / macOS Windows App 自己弹凭据框（没有安全的传密码途径），这里不多问一次；
     // Linux 上把密码经管道交给 xfreerdp 的 /from-stdin，不进 argv，也不写盘。
     let pwMap: Record<string, string> = {};
     if (p.proxy_jump) {
@@ -1570,7 +1581,7 @@
     {#if update && !updateDismissed}
       <div class="updatetoast" role="status">
         <span class="uttitle">发现新版本 v{update.version}</span>
-        <span class="utsub">当前 v{currentVersion || '…'}，可手动下载或自动更新</span>
+        <span class="utsub">{macUpdateMode() ? `当前 v${currentVersion || '…'}，可前往下载新版本` : `当前 v${currentVersion || '…'}，可手动下载或自动更新`}</span>
         <button class="utact" onclick={openUpdateDialog}>查看更新</button>
         <button class="utact" onclick={skipThisVersion} title="这个版本不再提醒，出了更新的版本会再问">忽略此版本</button>
         <button class="dismiss" onclick={() => updateDismissed = true} title="这次先不，下次启动再提醒">✕</button>
@@ -1585,7 +1596,9 @@
             <button class="sclose" onmousedown={noFocus} onclick={() => updateOpen = false} aria-label="关闭更新窗口">✕</button>
           </div>
           <div class="updmeta">当前 v{currentVersion || '…'} · 最新 v{update.version}</div>
-          {#if installKind === 'portable' || installKind === 'other'}
+          {#if macUpdateMode()}
+            <div class="updhint">{MAC_UPDATE_HINT}</div>
+          {:else if installKind === 'portable' || installKind === 'other'}
             <div class="updhint">{installKind === 'other' ? OTHER_UPDATE_HINT : PORTABLE_UPDATE_HINT}</div>
           {/if}
           <pre class="updnotes">{update.notes || '（此版本没有更新说明）'}</pre>
@@ -1597,10 +1610,12 @@
             </div>
           {/if}
           <div class="updacts">
-            <button disabled={autoUpdating} onclick={openReleasePage}>手动下载</button>
-            <button disabled={autoUpdating || installKind === 'portable' || installKind === 'other'}
-                    title={installKind === 'other' ? OTHER_UPDATE_HINT : installKind === 'portable' ? PORTABLE_UPDATE_HINT : '下载安装包并自动安装'}
-                    onclick={autoUpdate}>{autoUpdating ? '更新中…' : '自动更新'}</button>
+            <button disabled={autoUpdating} onclick={openReleasePage}>{macUpdateMode() ? '前往下载' : '手动下载'}</button>
+            {#if !macUpdateMode()}
+              <button disabled={autoUpdating || installKind === 'portable' || installKind === 'other'}
+                      title={installKind === 'other' ? OTHER_UPDATE_HINT : installKind === 'portable' ? PORTABLE_UPDATE_HINT : '下载安装包并自动安装'}
+                      onclick={autoUpdate}>{autoUpdating ? '更新中…' : '自动更新'}</button>
+            {/if}
             <span class="spacer"></span>
             <button disabled={autoUpdating} onclick={skipThisVersion}>忽略此版本</button>
             <button disabled={autoUpdating} onclick={() => updateOpen = false}>稍后</button>
@@ -1757,6 +1772,7 @@
             </div>
             {#if updateMsg}<div class="supd">{updateMsg}</div>{/if}
             <label class="ck"><input type="checkbox" bind:checked={prefCheckUpdate} onchange={saveSettingsSoon} /> 启动时自动检查新版本（只访问 linyong.tech 更新服务器，不发任何本机信息）</label>
+            <div class="hint">macOS 版仅提示新版本，点「前往下载」用默认浏览器下载安装包，不执行应用内自动更新。</div>
 
             <div class="spath" title="设置、服务器列表、known_hosts 都存在这里">设置保存在：<code>{dataDir || '…'}</code></div>
           </div>
@@ -1868,12 +1884,12 @@
                 </div>
               </div>
             {/if}
-            <p class="hint">密码以明文存放在 data/secrets.json，仅建议在受信任设备使用；不勾选保存则下次连接会再次询问。Windows RDP 仍由系统客户端弹窗。</p>
+            <p class="hint">密码以明文存放在 data/secrets.json，仅建议在受信任设备使用；不勾选保存则下次连接会再次询问。Windows / macOS 的 RDP 仍由系统客户端弹窗。</p>
           {/if}
         {/if}
         {#if draft.protocol === 'rdp'}
           <div class="group">
-            <span class="gtitle">远程桌面（交给系统客户端 xfreerdp / mstsc）</span>
+            <span class="gtitle">远程桌面（交给系统客户端 mstsc / xfreerdp / Windows App）</span>
             <div class="field">
               <label class="lab" for="f-rdp-pw">密码</label>
               <div class="ctrl">
@@ -1890,7 +1906,7 @@
                 </div>
               </div>
             {/if}
-            <p class="hint">密码以明文存放在 data/secrets.json，仅建议在受信任设备使用；不勾选保存则下次连接会再次询问。Windows RDP 仍由系统客户端弹窗。</p>
+            <p class="hint">密码以明文存放在 data/secrets.json，仅建议在受信任设备使用；不勾选保存则下次连接会再次询问。Windows / macOS 的 RDP 仍由系统客户端弹窗。</p>
             <div class="field">
               <label class="lab" for="f-sec">兼容方式</label>
               <div class="ctrl">
@@ -1938,7 +1954,7 @@
               </div>
             </div>
           </div>
-          <p class="hint">桌面在独立窗口打开，不占标签页。Linux 用 xfreerdp（apt install freerdp3-x11），目录共享是精确到这一个目录；Windows 用自带 mstsc，密码在其弹窗里输入，目录共享是整个本地驱动器（远程里是 \\tsclient\C）。选了跳转时，RDP 流量经 SSH 跳板转发，适合 3389 只对跳板机开放的场景。</p>
+          <p class="hint">桌面在独立窗口打开，不占标签页。Windows 用自带 mstsc；Linux 用 xfreerdp（apt install freerdp3-x11）；macOS 用 Windows App / Microsoft Remote Desktop（需从 Mac App Store 安装）。密码均在其弹窗里输入。Linux 目录共享精确到单个目录，Windows 是整个本地驱动器（远程里是 \\tsclient\C）。选了跳转时，RDP 流量经 SSH 跳板转发，适合 3389 只对跳板机开放的场景。</p>
         {/if}
         <div class="field">
           <label class="lab" for="f-remark">备注</label>
